@@ -23,6 +23,7 @@ use std::cell::Cell;
 pub struct Frame {
     color: ColorBuffer,
     line_depth: ColorBuffer,
+    motion_depth: ColorBuffer,
     /// Per lighting mode (cascade, ray traced), a ping-pong pair.
     accum: [[ColorBuffer; 2]; 2],
     overlay: ColorBuffer,
@@ -34,6 +35,7 @@ impl Frame {
         Self {
             color: ColorBuffer::new(gpu, settings.width, settings.height),
             line_depth: ColorBuffer::depth(gpu, settings.width, settings.height),
+            motion_depth: ColorBuffer::depth(gpu, settings.width, settings.height),
             accum: [0, 1]
                 .map(|_| [0, 1].map(|_| ColorBuffer::new(gpu, settings.width, settings.height))),
             overlay: ColorBuffer::overlay(gpu, settings.width, settings.height),
@@ -51,6 +53,13 @@ impl Frame {
     /// `t` to it. Cleared to `1.0` when no line is drawn.
     pub fn line_depth(&self) -> &ColorBuffer {
         &self.line_depth
+    }
+
+    /// The volume tracer's representative depth, as a near→far fraction like
+    /// [`Self::line_depth`]: where its transmittance first drops below 0.1.
+    /// Cleared to `1.0` with the line depth; read to reproject the denoiser.
+    pub fn motion_depth(&self) -> &ColorBuffer {
+        &self.motion_depth
     }
 
     /// One of the two ping-ponged accumulation buffers of lighting `mode`
@@ -83,6 +92,8 @@ pub struct Surface {
     accumulators: [Accumulator; 2],
     /// The lighting mode of the last plan.
     mode: Cell<usize>,
+    /// Whether the scene presented is denoised: then without the low-sample blur.
+    denoised: Cell<bool>,
     changed: bool,
     /// The HDR presentation to use when the toggle is on, or `None` when the
     /// surface can't present HDR at all. `ExtendedSrgbLinear` (native) is
@@ -127,6 +138,7 @@ impl Surface {
             accumulate_buffer: AccumulateBuffer::new(gpu),
             accumulators: [Accumulator::new(), Accumulator::new()],
             mode: Cell::new(0),
+            denoised: Cell::new(false),
             hdr,
             presentation: Presentation::Sdr,
             hdr_headroom: 2.0,
@@ -175,8 +187,7 @@ impl Surface {
     /// exactly the on-screen SDR look, UI included. `scene` is the tone-map
     /// input (the accumulated mean, or the raw sample buffer).
     pub fn export(&self, gpu: &Gpu, cmd: &mut CommandEncoder, frame: &Frame, scene: &ColorBuffer) {
-        self.present
-            .set_uniform(gpu, 1.0, self.accumulator().samples());
+        self.present.set_uniform(gpu, 1.0, self.blur_samples());
         self.present
             .export(cmd, scene, frame, frame.export().view());
     }
@@ -193,14 +204,30 @@ impl Surface {
                 self.hdr_headroom.clamp(1.0, self.hdr_headroom_limit(gpu))
             };
 
-            self.present
-                .set_uniform(gpu, headroom, self.accumulator().samples());
+            self.present.set_uniform(gpu, headroom, self.blur_samples());
             self.present
                 .dispatch(&mut cmd, scene, frame, &view, self.presentation);
 
             gpu.submit(cmd);
             gpu.queue().present(surface);
         }
+    }
+
+    pub fn set_denoised(&self, denoised: bool) {
+        self.denoised.set(denoised);
+    }
+
+    fn blur_samples(&self) -> u32 {
+        if self.denoised.get() {
+            u32::MAX
+        } else {
+            self.accumulator().samples()
+        }
+    }
+
+    /// The lighting mode of the last plan.
+    pub fn mode(&self) -> usize {
+        self.mode.get()
     }
 
     fn accumulator(&self) -> &Accumulator {

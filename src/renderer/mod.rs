@@ -1,4 +1,5 @@
 pub mod accumulate;
+pub mod denoise;
 pub mod lighting;
 pub mod line;
 pub mod present;
@@ -11,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::renderer::{
-    lighting::LightingRenderer, line::LineRenderer, util::clear::ClearPipeline,
+    denoise::{DenoiseInput, Denoiser},
+    lighting::LightingRenderer,
+    line::LineRenderer,
+    util::clear::ClearPipeline,
     volume::VolumeRenderer,
 };
 use ui::UiRenderer;
@@ -46,6 +50,9 @@ pub struct Renderer {
     volume: VolumeRenderer,
     lighting: LightingRenderer,
     line: LineRenderer,
+    denoise: Denoiser,
+    /// The lighting mode the denoiser's history belongs to.
+    denoise_mode: Option<usize>,
     ui: UiRenderer,
 
     asset: Asset,
@@ -62,6 +69,8 @@ impl Renderer {
             volume: VolumeRenderer::new(gpu),
             lighting: LightingRenderer::new(gpu),
             line: LineRenderer::new(gpu),
+            denoise: Denoiser::new(gpu),
+            denoise_mode: None,
 
             asset: Asset::new(gpu),
         }
@@ -97,8 +106,10 @@ impl Renderer {
         // accumulated image. Camera movement is polled here (not covered by
         // `lighting_changed`); the view-independent radiance cascades keep their
         // own gate, so a camera-only move just re-traces per sample.
-        let scene_dirty =
-            self.asset.changed() | controller.lighting_changed() | controller.take_camera_changed();
+        let scene_changed = self.asset.changed() | controller.lighting_changed();
+        let reshaped =
+            self.asset.changed() | controller.volume_changed() | controller.line_changed();
+        let scene_dirty = scene_changed | controller.take_camera_changed();
 
         let settings = *controller.settings();
         let plan =
@@ -120,7 +131,10 @@ impl Renderer {
                 // clamp is a no-op wherever it stays 1.0 (no line, or lines off).
                 cmd.begin_render_pass(&RenderPassDescriptor {
                     label: Some("line/depth_clear"),
-                    color_attachments: &[Some(frame.line_depth().attachment_clear_far())],
+                    color_attachments: &[
+                        Some(frame.line_depth().attachment_clear_far()),
+                        Some(frame.motion_depth().attachment_clear_far()),
+                    ],
                     ..Default::default()
                 });
 
@@ -183,6 +197,37 @@ impl Renderer {
                 .surface
                 .resolve(gpu, &mut cmd, &settings, plan.render)
                 .expect("frame present");
+
+            let scene = if !settings.denoise {
+                self.denoise_mode = None;
+                self.surface.set_denoised(false);
+                scene
+            } else if plan.render {
+                let mode = self.surface.mode();
+                let reset = self.denoise_mode != Some(mode);
+                self.denoise_mode = Some(mode);
+                self.surface.set_denoised(true);
+
+                self.denoise.dispatch(
+                    gpu,
+                    &mut cmd,
+                    controller,
+                    frame,
+                    DenoiseInput {
+                        scene: frame.color(),
+                        mean: scene,
+                        samples: match self.surface.accumulation().samples {
+                            n if settings.accumulate && n > 1 => n,
+                            _ => 0,
+                        },
+                        changed: scene_changed,
+                        reshaped,
+                        reset,
+                    },
+                )
+            } else {
+                self.denoise.output().unwrap_or(scene)
+            };
 
             self.ui.paint(gpu, &mut cmd, frame);
 

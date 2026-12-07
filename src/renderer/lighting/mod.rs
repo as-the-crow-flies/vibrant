@@ -28,6 +28,8 @@ pub struct LightingRenderer {
     // One pipeline per distinct `CASCADE_LAYOUT` entry and lobe count; the
     // level is read from the radiance buffer's `CASCADE_OPTS`.
     pipelines: Vec<(CascadeKey, Lazy<ComputePipeline>)>,
+    // One per axis.
+    blur: [Lazy<ComputePipeline>; 3],
 }
 
 impl LightingRenderer {
@@ -61,7 +63,17 @@ impl LightingRenderer {
             })
             .collect();
 
-        Self { pipelines }
+        let blur = [0u32, 1, 2].map(|axis| {
+            gpu.lazy("GaussianRadianceBlur", move |gpu| {
+                gpu.compute(
+                    "GaussianRadianceBlur",
+                    &gpu.pipeline_layout(&[&GaussianRadianceBuffer::layout_blur(gpu)]),
+                    &gpu.shader_with("renderer/lighting/blur.wgsl", &[("AXIS", &axis)]),
+                )
+            })
+        });
+
+        Self { pipelines, blur }
     }
 
     pub fn dispatch_for(
@@ -84,6 +96,15 @@ impl LightingRenderer {
     ) {
         for cascade in (0..GaussianRadianceBuffer::LEVELS as usize).rev() {
             self.cascade(cmd, environment, hdri, radiance, volume, cascade);
+        }
+
+        // Level 0 → display → level 0 → display.
+        let size = (radiance.blur_size() + 3) / 4;
+        for (axis, pipeline) in self.blur.iter().enumerate() {
+            let mut pass = compute_pass(cmd, "cascade/blur");
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, radiance.binding_blur(axis != 1), &[]);
+            pass.dispatch_workgroups(size.x, size.y, size.z);
         }
     }
 

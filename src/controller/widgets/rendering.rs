@@ -21,6 +21,9 @@ const LIGHTMAP_RESOLUTIONS: [u32; 7] = [64, 96, 128, 160, 192, 224, 256];
 /// Selectable lighting lobe counts.
 const LOBES: [u32; 3] = [8, 16, 32];
 
+/// Selectable volume samples per pixel.
+pub const SAMPLES_PER_PIXEL: [u32; 4] = [1, 2, 4, 8];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Quality {
     Low,
@@ -37,12 +40,13 @@ impl Quality {
         Quality::Custom,
     ];
 
-    /// `(lightmap resolution, lobes)` for a preset; `None` for `Custom`.
-    fn preset(self) -> Option<(u32, u32)> {
+    /// `(lightmap resolution, lobes, samples per pixel)` for a preset; `None`
+    /// for `Custom`.
+    fn preset(self) -> Option<(u32, u32, u32)> {
         match self {
-            Quality::Low => Some((64, 8)),
-            Quality::Medium => Some((96, 16)),
-            Quality::High => Some((128, 32)),
+            Quality::Low => Some((64, 8, 2)),
+            Quality::Medium => Some((96, 16, 4)),
+            Quality::High => Some((128, 32, 8)),
             Quality::Custom => None,
         }
     }
@@ -72,6 +76,7 @@ pub struct RenderingWidget {
     quality: Quality,
     lightmap_resolution: u32,
     lobes: u32,
+    samples_per_pixel: u32,
     /// While true, HDR strength follows the display's headroom limit. Cleared
     /// when the user drags the slider below the max, re-set if they drag it
     /// back up.
@@ -98,6 +103,7 @@ impl RenderingWidget {
             quality: Quality::Medium,
             lightmap_resolution: 96,
             lobes: 16,
+            samples_per_pixel: 4,
             hdr_headroom_auto: true,
         }
     }
@@ -341,9 +347,10 @@ impl RenderingWidget {
                                     )
                                     .changed()
                                 {
-                                    if let Some((resolution, lobes)) = preset.preset() {
+                                    if let Some((resolution, lobes, samples)) = preset.preset() {
                                         self.lightmap_resolution = resolution;
                                         self.lobes = lobes;
+                                        self.samples_per_pixel = samples;
                                     }
                                     self.track();
                                 }
@@ -395,6 +402,36 @@ impl RenderingWidget {
                                 }
                             });
                     });
+                    ui.end_row();
+
+                    ui.label("Samples per Pixel").on_hover_text(
+                        "How many points along each ray through the volume are \
+                     lit per frame. More samples give a less noisy image but \
+                     render more slowly.",
+                    );
+                    ui.add_enabled_ui(custom, |ui| {
+                        ComboBox::from_id_salt("SamplesPerPixel")
+                            .selected_text(format!("{}", self.samples_per_pixel))
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for setting in SAMPLES_PER_PIXEL {
+                                    ui.selectable_value(
+                                        &mut self.samples_per_pixel,
+                                        setting,
+                                        format!("{setting}"),
+                                    )
+                                    .track(self);
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.label("Denoise").on_hover_text(
+                        "Smooth away the noise while the view moves, by learning \
+                     from previous frames how each pixel relates to its \
+                     surroundings.",
+                    );
+                    ui.checkbox(&mut settings.denoise, "").track(self);
                     ui.end_row();
                 });
             },
@@ -508,30 +545,6 @@ impl RenderingWidget {
                      lights no longer fall between samples and flicker.",
                     );
                     ui.checkbox(&mut hdri.prefilter, "").track(self);
-                    ui.end_row();
-
-                    ui.label("Sample One Lobe").on_hover_text(
-                        "While the image accumulates, light each step from one \
-                     randomly picked lobe instead of all of them: faster, but \
-                     noisier per frame.",
-                    );
-                    ui.checkbox(&mut hdri.sample_lobe, "").track(self);
-                    ui.end_row();
-
-                    ui.label("Lookup Jitter").on_hover_text(
-                        "While the image accumulates, randomly offset each lighting \
-                     probe lookup by up to two probes, so the blocky blend \
-                     between probes averages out smooth. Volume and lines.",
-                    );
-                    ui.checkbox(&mut settings.lookup_jitter, "").track(self);
-                    ui.end_row();
-
-                    ui.label("Nearest Probe Sampling").on_hover_text(
-                        "While the image accumulates, light each step from one \
-                     lobe of the nearest lighting probe instead of a blend of \
-                     the surrounding ones.",
-                    );
-                    ui.checkbox(&mut hdri.nearest_probes, "").track(self);
                     ui.end_row();
 
                     ui.label("Uniform Share").on_hover_text(
@@ -661,6 +674,17 @@ impl RenderingWidget {
 
     pub fn lobes(&self) -> u32 {
         self.lobes
+    }
+
+    pub fn samples_per_pixel(&self) -> u32 {
+        self.samples_per_pixel
+    }
+
+    /// Override the samples per pixel. For headless callers (benches) that
+    /// never open the widget.
+    pub fn set_samples_per_pixel(&mut self, samples: u32) {
+        self.quality = Quality::Custom;
+        self.samples_per_pixel = samples;
     }
 
     /// Override the lobe count. For headless callers (benches) that never open

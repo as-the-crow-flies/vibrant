@@ -15,15 +15,16 @@ use crate::{
         volume::PhysicalVolume,
         Asset,
     },
-    controller::Controller,
+    controller::{widgets::rendering::SAMPLES_PER_PIXEL, Controller},
     gpu::{Gpu, Lazy},
     surface::{color::ColorBuffer, Frame},
 };
 
 pub struct GaussianVolumeRenderer {
-    pipeline: Lazy<RenderPipeline>,
-    /// Per microfacet and mirror Fresnel.
-    traced: [Lazy<RenderPipeline>; 2],
+    /// Per samples per pixel.
+    pipeline: [Lazy<RenderPipeline>; SAMPLES_PER_PIXEL.len()],
+    /// Per microfacet and mirror Fresnel, then per samples per pixel.
+    traced: [[Lazy<RenderPipeline>; SAMPLES_PER_PIXEL.len()]; 2],
     // Group 3: HDRI material settings + the combined-mode line-depth target.
     // Built per dispatch since the line-depth view lives on the (resizable) Frame.
     material_layout: BindGroupLayout,
@@ -42,26 +43,35 @@ impl GaussianVolumeRenderer {
             &material_layout,
         ]);
 
-        let pipeline = |label: &'static str, traced: bool, mirror: bool| {
+        let pipeline = |name: &'static str, traced: bool, mirror: bool, samples: u32| {
             let layout = layout.clone();
-            gpu.lazy(label, move |gpu| {
-                gpu.quad(
-                    label,
+            let label = format!("{name}::{samples}spp");
+            gpu.lazy(label.clone(), move |gpu| {
+                gpu.quad_targets(
+                    &label,
                     &layout,
-                    ColorBuffer::target_premultiplied(),
+                    &[
+                        Some(ColorBuffer::target_premultiplied()),
+                        Some(ColorBuffer::depth_target()),
+                    ],
                     &gpu.shader_with(
                         "renderer/volume/render/trace.wgsl",
-                        &[("TRACED", &traced), ("MIRROR_FRESNEL", &mirror)],
+                        &[
+                            ("TRACED", &traced),
+                            ("MIRROR_FRESNEL", &mirror),
+                            ("SLOTS", &format!("{samples}u")),
+                        ],
                     ),
                 )
             })
         };
 
         Self {
-            pipeline: pipeline("GaussianVolumeTrace", false, false),
+            pipeline: SAMPLES_PER_PIXEL.map(|n| pipeline("GaussianVolumeTrace", false, false, n)),
             traced: [
-                pipeline("GaussianVolumeTrace::Traced", true, false),
-                pipeline("GaussianVolumeTrace::TracedMirror", true, true),
+                SAMPLES_PER_PIXEL.map(|n| pipeline("GaussianVolumeTrace::Traced", true, false, n)),
+                SAMPLES_PER_PIXEL
+                    .map(|n| pipeline("GaussianVolumeTrace::TracedMirror", true, true, n)),
             ],
             material_layout,
             classified_layout,
@@ -136,7 +146,10 @@ impl GaussianVolumeRenderer {
 
         let mut pass = cmd.begin_render_pass(&RenderPassDescriptor {
             label: Some("volume/trace"),
-            color_attachments: &[Some(frame.color().attachment())],
+            color_attachments: &[
+                Some(frame.color().attachment()),
+                Some(frame.motion_depth().attachment()),
+            ],
             ..Default::default()
         });
 
@@ -150,11 +163,17 @@ impl GaussianVolumeRenderer {
             1.0,
         );
 
+        let samples = controller.radiance().samples_per_pixel();
+        let samples = SAMPLES_PER_PIXEL
+            .iter()
+            .position(|&n| n == samples)
+            .unwrap_or(0);
+
         let settings = controller.settings();
         if settings.ray_traced {
-            pass.set_pipeline(&self.traced[settings.mirror_fresnel as usize]);
+            pass.set_pipeline(&self.traced[settings.mirror_fresnel as usize][samples]);
         } else {
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.pipeline[samples]);
         }
 
         pass.set_bind_group(0, radiance.binding(), &[]);

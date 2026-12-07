@@ -86,8 +86,6 @@ pub struct Settings {
     /// unchanged (progressive refinement + sub-pixel AA). When off, every frame
     /// renders from scratch like a game loop and the app never idles.
     pub accumulate: bool,
-    /// Jitter the probe lookups while accumulating (volume and lines).
-    pub lookup_jitter: bool,
     /// Hard cap on accumulated samples; accumulation stops here even if the
     /// noise metric never drops below `noise_threshold`.
     pub max_samples: u32,
@@ -95,6 +93,8 @@ pub struct Settings {
     /// the render loop goes idle. Larger = stop sooner (noisier).
     pub noise_threshold: f32,
     pub noise: Noise,
+    /// Denoise every traced frame (Iglesias-Guitian et al. 2022).
+    pub denoise: bool,
     /// Light the volume by tracing a ray to the environment per sample instead
     /// of reading the radiance cascade. Accumulates separately.
     pub ray_traced: bool,
@@ -139,10 +139,10 @@ impl Settings {
             hdr: false,
             hdr_headroom: 1.0,
             accumulate: true,
-            lookup_jitter: true,
             max_samples: 512,
             noise_threshold: 1.0e-3,
             noise: Noise::Blue,
+            denoise: true,
             ray_traced: false,
             mirror_fresnel: false,
         }

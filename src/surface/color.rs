@@ -47,6 +47,17 @@ impl ColorBuffer {
         )
     }
 
+    /// A scene-format buffer compute passes write, as the denoiser's output.
+    pub fn storage(gpu: &Gpu, width: u32, height: u32) -> Self {
+        Self::create(
+            gpu,
+            width,
+            height,
+            Self::FORMAT,
+            TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+        )
+    }
+
     pub fn overlay(gpu: &Gpu, width: u32, height: u32) -> Self {
         Self::create(
             gpu,

@@ -7,16 +7,23 @@
 
 #![allow(dead_code)] // Each bench binary uses a different subset.
 
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf};
 
 use pollster::FutureExt;
 use vibrant::{
-    asset::{line::LineBuffer, radiance::GaussianRadianceBuffer, volume::PhysicalVolume, Asset},
+    asset::{
+        line::LineBuffer,
+        material::{MaterialNode, MaterialPreset},
+        radiance::GaussianRadianceBuffer,
+        volume::PhysicalVolume,
+        Asset,
+    },
     controller::Controller,
     file::FileStage,
     gpu::Gpu,
     renderer::{
         accumulate::AccumulatePipeline,
+        denoise::{DenoiseInput, Denoiser},
         lighting::LightingRenderer,
         line::{
             deposit::LineDepositPipeline, occupancy::LineOccupancyPipeline,
@@ -97,9 +104,18 @@ pub struct Bench {
     pub accumulate: AccumulatePipeline,
     pub accumulate_buffer: AccumulateBuffer,
     pub present: PresentPipeline,
+    pub denoise: RefCell<Denoiser>,
 
     present_target: TextureView,
 }
+
+/// The skull-stripped brain's materials: air below 0.31, then grey and white
+/// matter (positions on the histogram, 0..1).
+const SHARP_MATERIALS: [(f32, MaterialPreset); 3] = [
+    (0.31, MaterialPreset::Air),
+    (0.52, MaterialPreset::GreyMatter),
+    (0.785, MaterialPreset::WhiteMatter),
+];
 
 pub fn setup() -> Bench {
     let settings = &SETTINGS;
@@ -110,22 +126,52 @@ pub fn setup() -> Bench {
 
     // Push the scene files onto the global FileStage queue, then let `Asset`
     // drain + build them exactly as the app does on load.
-    FileStage::load_path_blocking(&PathBuf::from(settings.volume_path));
+    // SHARP=1: the skull-stripped brain with hard material boundaries, as on
+    // feature/cascade-redesign, seen orthographically.
+    let sharp = std::env::var("SHARP").is_ok_and(|sharp| sharp == "1");
+    let volume_path = match sharp {
+        true => "/Users/bkraaijeveld/Data/HCP-100307/100307_t1w_hd_bet.nii.gz",
+        false => settings.volume_path,
+    };
+    FileStage::load_path_blocking(&PathBuf::from(volume_path));
     FileStage::load_path_blocking(&PathBuf::from(settings.line_path));
 
     let mut controller = Controller::new();
     controller.settings_mut().width = settings.width;
     controller.settings_mut().height = settings.height;
     controller.set_viewport(settings.width as f32, settings.height as f32);
+    if sharp {
+        controller.camera_mut().set_fov(0.0);
+    }
     controller
         .rendering_mut()
         .set_lightmap_resolution(settings.lightmap_resolution);
     let lobes = lobes();
     controller.rendering_mut().set_lobes(lobes);
+    if let Some(samples) = std::env::var("VOLUME_SPP").ok().and_then(|n| n.parse().ok()) {
+        controller.rendering_mut().set_samples_per_pixel(samples);
+    }
     controller.settings_mut().alpha = alpha();
 
     let mut asset = Asset::new(&gpu);
     asset.update(&gpu, &mut controller); // builds line/volume/physical_volume/radiance
+
+    if sharp {
+        for volume in &mut asset.volumes {
+            volume.settings_mut().nodes = SHARP_MATERIALS
+                .iter()
+                .enumerate()
+                .map(|(id, &(position, preset))| MaterialNode {
+                    id: id as u64,
+                    selected: false,
+                    position,
+                    preset,
+                    material: preset.material().expect("preset"),
+                })
+                .collect();
+            volume.update_settings(&gpu);
+        }
+    }
 
     // Grow the index buffer like the app does over its first frames: build the
     // acceleration structure, read back the size it needed, resize, repeat.
@@ -153,14 +199,13 @@ pub fn setup() -> Bench {
             .as_ref()
             .map_or(0, |line| line.voxel_index().required_index_size()),
     );
-    asset.hdri.index = settings.hdri_index;
+    asset.hdri.index = std::env::var("HDRI")
+        .ok()
+        .and_then(|index| index.parse().ok())
+        .unwrap_or(settings.hdri_index);
     asset.hdri.settings_mut().rotation = settings.hdri_rotation;
     asset.hdri.settings_mut().strength = settings.hdri_strength;
-    asset.hdri.update_settings(
-        &gpu,
-        controller.settings().accumulate,
-        controller.settings().lookup_jitter,
-    );
+    asset.hdri.update_settings(&gpu);
     asset.environment.update(&gpu, &controller, Vec2::ZERO, 0);
 
     let frame = Frame::new(&gpu, controller.settings());
@@ -198,6 +243,7 @@ pub fn setup() -> Bench {
         accumulate: AccumulatePipeline::new(&gpu),
         accumulate_buffer: AccumulateBuffer::new(&gpu),
         present: PresentPipeline::new(&gpu, TextureFormat::Bgra8Unorm, TextureFormat::Rgba16Float),
+        denoise: RefCell::new(Denoiser::new(&gpu)),
 
         gpu,
         controller,
@@ -228,7 +274,10 @@ impl Bench {
             Pass::new("line/depth_clear", move |cmd| {
                 cmd.begin_render_pass(&RenderPassDescriptor {
                     label: Some("line/depth_clear"),
-                    color_attachments: &[Some(b.frame.line_depth().attachment_clear_far())],
+                    color_attachments: &[
+                        Some(b.frame.line_depth().attachment_clear_far()),
+                        Some(b.frame.motion_depth().attachment_clear_far()),
+                    ],
                     ..Default::default()
                 });
             }),
@@ -289,6 +338,22 @@ impl Bench {
                     b.frame.accum(0, 0),
                     b.frame.accum(0, 1),
                 )
+            }),
+            Pass::new("denoise", move |cmd| {
+                b.denoise.borrow_mut().dispatch(
+                    &b.gpu,
+                    cmd,
+                    &b.controller,
+                    &b.frame,
+                    DenoiseInput {
+                        scene: b.frame.color(),
+                        mean: b.frame.color(),
+                        samples: 0,
+                        changed: false,
+                        reshaped: false,
+                        reset: false,
+                    },
+                );
             }),
             Pass::new("present", move |cmd| b.present_frame(cmd)),
         ]
@@ -357,6 +422,11 @@ impl Bench {
 
     /// One-time population run from `setup`: scene build + a full radiance solve
     /// via the direct calls `cascade.rs` benchmarks.
+    /// Re-solve the cascade after a scene change, as the app does once.
+    pub fn relight(&self) {
+        self.time_pass(|cmd| self.prime_static(cmd));
+    }
+
     fn prime_static(&self, cmd: &mut CommandEncoder) {
         self.record_scene_build(cmd);
 
@@ -381,7 +451,10 @@ impl Bench {
         self.clear.dispatch(cmd, frame.color());
         cmd.begin_render_pass(&RenderPassDescriptor {
             label: Some("line/depth_clear"),
-            color_attachments: &[Some(frame.line_depth().attachment_clear_far())],
+            color_attachments: &[
+                Some(frame.line_depth().attachment_clear_far()),
+                Some(frame.motion_depth().attachment_clear_far()),
+            ],
             ..Default::default()
         });
 

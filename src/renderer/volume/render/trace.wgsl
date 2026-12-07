@@ -19,7 +19,6 @@ const MIRROR_FRESNEL: bool = false;
 
 @group(0) @binding(0) var RADIANCE: texture_3d<f32>;
 @group(0) @binding(1) var GAUSSIAN: texture_3d<f32>;
-@group(0) @binding(3) var WEIGHTS: texture_3d<f32>;
 @group(0) @binding(7) var<uniform> CASCADE_OPTS: CascadeOpts;
 @group(0) @binding(8) var PHASE: texture_3d<f32>;
 
@@ -50,8 +49,22 @@ fn vertex(@builtin(vertex_index) index: u32) -> Fragment {
     return Fragment(vec4<f32>(uv, 0.0, 1.0), uv);
 }
 
+// `depth` is the near→far fraction of the pixel's representative point, for
+// reprojection: where the transmittance first drops below DEPTH_TRANSMITTANCE
+// (Martschinke et al. 2019), else the most opaque tentative collision.
+struct Traced {
+    @location(0) color: vec4<f32>,
+    @location(1) depth: f32,
+}
+
+// Deeper thresholds lag the history behind soft surfaces.
+const DEPTH_TRANSMITTANCE: f32 = 0.7;
+
+// Collisions shaded per ray: the quality's samples per pixel.
+const SLOTS: u32 = 4u;
+
 @fragment
-fn fragment(fragment: Fragment) -> @location(0) vec4<f32> {
+fn fragment(fragment: Fragment) -> Traced {
     // View space: an imprecise `w` only slides a point along its own ray.
     let near = unproject(vec3<f32>(fragment.uv, 0.0));
     let far = unproject(vec3<f32>(fragment.uv, 1.0));
@@ -64,7 +77,9 @@ fn fragment(fragment: Fragment) -> @location(0) vec4<f32> {
     let crop = CLASSIFY.crop;
     let hit = intersectAABB(origin, direction, max(0.5 + crop.min.xyz, vec3<f32>(0.0)), min(0.5 + crop.max.xyz, vec3<f32>(1.0)));
 
-    if (hit.x > hit.y) { return vec4<f32>(0.0); }
+    let line_s = textureLoad(LINE_DEPTH, vec2<i32>(fragment.position.xy), 0).r;
+
+    if (hit.x > hit.y) { return Traced(vec4<f32>(0.0), line_s); }
 
     // Combined mode: stop the march at the first line surface. The line tracer
     // writes `s`, the fraction of its near→far segment where it first hit; both
@@ -72,8 +87,6 @@ fn fragment(fragment: Fragment) -> @location(0) vec4<f32> {
     // `t` here is `s * length(far - near)` (AABB `t` is arc length along
     // `direction`, whose fraction of the segment is `t / length(far - near)`).
     // LINE_DEPTH is cleared to 1.0, making this a no-op where no line was drawn.
-    let line_s = textureLoad(LINE_DEPTH, vec2<i32>(fragment.position.xy), 0).r;
-
     let entry = max(hit.x, 0.0);
     let exit = min(hit.y, line_s * length(far - near));
 
@@ -82,18 +95,20 @@ fn fragment(fragment: Fragment) -> @location(0) vec4<f32> {
 
     let pixel = vec2<u32>(fragment.position.xy);
 
-    // Both estimators share the tentative collisions: spectral delta tracking
-    // (Kutz et al. 2017) picks the one real collision that's shaded, ratio
-    // tracking estimates the transmittance behind alpha.
-    var weight = vec3<f32>(1.0);
+    // Both estimators share the tentative collisions: a collision estimator
+    // weighs each by the transmittance before it, and weighted reservoirs pick
+    // SLOTS of them to shade; ratio tracking estimates the transmittance behind
+    // alpha.
     var transmittance = vec3<f32>(1.0);
-    var collided = false;
-    // The real collision, shaded after the loop so neighbouring pixels shade
-    // together instead of each at its own iteration.
-    var collision = vec3<f32>(0.0);
-    var collision_weight = vec3<f32>(0.0);
+    var total = 0.0;
+    var picked: array<vec3<f32>, SLOTS>;
+    var picked_weight: array<vec3<f32>, SLOTS>;
 
     var tracker = begin_tracking(origin, direction, entry, exit);
+
+    var depth = exit;
+    var found = false;
+    var largest_drop = 0.0;
 
     // One draw per tentative collision: the optical depth to it carries across
     // block boundaries, so the first collision takes the pixel's blue noise.
@@ -115,56 +130,71 @@ fn fragment(fragment: Fragment) -> @location(0) vec4<f32> {
         let material = to_material(classified);
         let fictitious = max(majorant - material.extinction, vec3<f32>(0.0));
 
-        if (!collided) {
-            let real = average(weight * material.extinction);
-            let total = real + average(weight * fictitious);
-            let p = select(1.0, real / total, total > 0.0);
+        let weight = transmittance * material.extinction / majorant;
+        let w = average(weight);
 
-            if (u.y < p) {
-                collision = uv;
-                collision_weight = weight * material.extinction / (majorant * p);
-                collided = true;
-            } else {
-                weight *= fictitious / (majorant * (1.0 - p));
+        if (w > 0.0) {
+            total += w;
+            for (var k = 0u; k < SLOTS; k++) {
+                if (fract(u.y + f32(k) / f32(SLOTS)) * total < w) {
+                    picked[k] = uv;
+                    picked_weight[k] = weight / w;
+                }
             }
         }
 
+        let before = max(transmittance.x, max(transmittance.y, transmittance.z));
         transmittance *= fictitious / majorant;
 
         // Russian roulette ends ratio tracking once little light gets through.
         let largest = max(transmittance.x, max(transmittance.y, transmittance.z));
+
+        if (!found) {
+            if (largest < DEPTH_TRANSMITTANCE) {
+                depth = tracker.t;
+                found = true;
+            } else if (before - largest > largest_drop) {
+                depth = tracker.t;
+                largest_drop = before - largest;
+            }
+        }
         if (largest < ROULETTE) {
             let survival = largest / ROULETTE;
             transmittance = select(vec3<f32>(0.0), transmittance / survival, u.z < survival);
         }
 
-        if (collided && all(transmittance == vec3<f32>(0.0))) { break; }
+        if (all(transmittance == vec3<f32>(0.0))) { break; }
 
         i++;
         u = flight_noise(pixel, 2u, i);
         tracker.depth = -log(1.0 - u.x);
     }
 
+    // Shaded after the loop so neighbouring pixels shade together instead of
+    // each at its own iteration.
     var color = vec3<f32>(0.0);
 
-    if (collided) {
-        let classified = classify(collision);
-        let material = to_material(classified);
+    if (total > 0.0) {
+        for (var k = 0u; k < SLOTS; k++) {
+            let collision = picked[k];
+            let classified = classify(collision);
+            let material = to_material(classified);
 
-        if (TRACED) {
-            color = collision_weight * traced_scatter(collision, direction, classified, material, view, pixel);
-        } else {
-            let lookup = noise(pixel, 0u);
-            let pick = noise(pixel, 1u);
-            let noise = StepNoise(tent(lookup.xyz), pick.xyz - 0.5, pick.w, lookup.w);
-            color = collision_weight * scatter(collision, direction, classified, material, view, noise);
+            if (TRACED) {
+                color += picked_weight[k] * traced_scatter(collision, direction, classified, material, view, pixel, k);
+            } else {
+                let coin = noise(pixel, select(1u, 16u + k, k > 0u)).w;
+                color += picked_weight[k] * scatter(collision, direction, classified, material, view, coin);
+            }
         }
+        color *= total / f32(SLOTS);
     }
 
     let alpha = 1.0 - brightness(transmittance);
 
     // Linear HDR radiance; tone mapping happens once in the present pass.
-    return vec4<f32>(color, alpha);
+    let s = select(line_s, depth / length(far - near), found || largest_drop > 0.0);
+    return Traced(vec4<f32>(color, alpha), s);
 }
 
 // The interface at a real collision. The ior one voxel back along the ray sets
@@ -185,7 +215,7 @@ fn interface_at(uv: vec3<f32>, direction: vec3<f32>, material: Material) -> Inte
 }
 
 // Outgoing radiance at a real collision from the cascade.
-fn scatter(uv: vec3<f32>, direction: vec3<f32>, classified: Classified, material: Material, view: vec3<f32>, noise: StepNoise) -> vec3<f32> {
+fn scatter(uv: vec3<f32>, direction: vec3<f32>, classified: Classified, material: Material, view: vec3<f32>, coin: f32) -> vec3<f32> {
     let surface = interface_at(uv, direction, material);
 
     // Without an interface F is 0 whatever the normal: no gradient, no lobes.
@@ -203,10 +233,10 @@ fn scatter(uv: vec3<f32>, direction: vec3<f32>, classified: Classified, material
         // Russian roulette: the specular lobes run with probability ~F and are
         // weighted back to F, so weak reflections rarely pay for them.
         let p = min(F / SPECULAR_ROULETTE, 1.0);
-        specular = select(0.0, F / p, noise.coin < p);
+        specular = select(0.0, F / p, coin < p);
     }
 
-    return sample_outgoing_radiance(uv, noise, normal, view, surface.albedo, specular, surface.Fdr);
+    return sample_outgoing_radiance(uv, normal, view, surface.albedo, specular, surface.Fdr);
 }
 
 // Fresnel factor at and above which the specular lobes always run.
@@ -216,7 +246,7 @@ const SPECULAR_ROULETTE: f32 = 0.05;
 // environment: one-sample MIS (balance heuristic) over bounded VNDF sampling of
 // the GGX lobe and hierarchical warping of the environment, with a uniform
 // share against blocked bright light. The phase is isotropic.
-fn traced_scatter(uv: vec3<f32>, direction: vec3<f32>, classified: Classified, material: Material, view: vec3<f32>, pixel: vec2<u32>) -> vec3<f32> {
+fn traced_scatter(uv: vec3<f32>, direction: vec3<f32>, classified: Classified, material: Material, view: vec3<f32>, pixel: vec2<u32>, slot: u32) -> vec3<f32> {
     let surface = interface_at(uv, direction, material);
     let diffuse = HDRI_SETTINGS.phase * surface.albedo * (1.0 - surface.Fdr) / (4.0 * PI);
 
@@ -242,7 +272,7 @@ fn traced_scatter(uv: vec3<f32>, direction: vec3<f32>, classified: Classified, m
     let mean = environment_mean();
     let share = select(1.0, HDRI_SETTINGS.traced_uniform_share, mean > 0.0);
 
-    let xi = noise(pixel, 3u);
+    let xi = noise(pixel, 3u + 3u * slot);
     var omega = vec3<f32>(0.0);
 
     if (xi.x < specular) {
@@ -276,7 +306,7 @@ fn traced_scatter(uv: vec3<f32>, direction: vec3<f32>, classified: Classified, m
     let exit = intersectAABB(uv, step, max(0.5 + crop.min.xyz, vec3<f32>(0.0)), min(0.5 + crop.max.xyz, vec3<f32>(1.0))).y;
     let lines = CASCADE_OPTS.include_lines != 0u;
 
-    return radiance * ratio_tracking(uv, step, 0.0, exit, lines, pixel, 4u) / pdf;
+    return radiance * ratio_tracking(uv, step, 0.0, exit, lines, pixel, 4u + 3u * slot) / pdf;
 }
 
 // HdriSettings.traced_strategy; 0 is MIS.
@@ -313,20 +343,8 @@ fn sample_normal(uv: vec3<f32>, classified: Classified, fallback: vec3<f32>) -> 
     return normalize(normal);
 }
 
-// Per pixel and frame. `tent` in [-1, 1]³ jitters the probe lookup:
-// averaged by accumulation, trilinear interpolation becomes a smooth B-spline.
-// `box` in [-½, ½)³ turns a nearest-probe read into trilinear on average,
-// `xi` in [0, 1) picks the lobe and `coin` in [0, 1) plays the specular roulette.
-struct StepNoise {
-    tent: vec3<f32>,
-    box: vec3<f32>,
-    xi: f32,
-    coin: f32,
-}
-
 fn sample_outgoing_radiance(
     uv: vec3<f32>,
-    noise: StepNoise,
     normal: vec3<f32>,
     view: vec3<f32>,
     albedo: vec3<f32>,
@@ -342,17 +360,7 @@ fn sample_outgoing_radiance(
         specular > 0.0,
     );
 
-    let offset = HDRI_SETTINGS.lookup_jitter * noise.tent;
-
-    var radiance = Radiance();
-
-    if (HDRI_SETTINGS.lobe_sampling == 0u) {
-        radiance = all_lobes(probe_grid_at(GAUSSIAN, uv, offset), shading);
-    } else if (HDRI_SETTINGS.nearest_probes != 0u) {
-        radiance = nearest_lobe(nearest_probe(uv, offset + noise.box), noise.xi, shading);
-    } else {
-        radiance = filtered_lobe(probe_grid_at(GAUSSIAN, uv, offset), noise.xi, shading);
-    }
+    let radiance = all_lobes(probe_grid_at(GAUSSIAN, uv), shading);
 
     return radiance.specular * specular + HDRI_SETTINGS.phase * radiance.phase * albedo * (1.0 - Fdr);
 }
@@ -403,115 +411,6 @@ fn all_lobes(grid: ProbeGrid, shading: Shading) -> Radiance {
     }
 
     return Radiance(specular, phase);
-}
-
-// One lobe of the probe nearest `uv` moved by `offset` cells, read unfiltered.
-fn nearest_lobe(probe: vec3<i32>, xi: f32, shading: Shading) -> Radiance {
-    let grid = vec3<i32>(probe_count());
-
-    let pick = pick_lobe(WeightSource(true, probe, vec3<f32>(0.0)), xi);
-    let texel = probe + grid * vec3<i32>(lobe_tile(pick.index));
-    let lobe = sg_lobe(SG(textureLoad(GAUSSIAN, texel, 0), textureLoad(RADIANCE, texel, 0).rgb));
-
-    var radiance = picked_radiance(lobe, pick, shading);
-    if (shading.isotropic) { radiance.phase = textureLoad(PHASE, probe, 0).rgb; }
-
-    return radiance;
-}
-
-// One lobe of the trilinearly filtered probe at `grid`.
-fn filtered_lobe(grid: ProbeGrid, xi: f32, shading: Shading) -> Radiance {
-    let local = grid.base / grid.stride;
-
-    let pick = pick_lobe(WeightSource(false, vec3<i32>(0), local), xi);
-    let lobe = grid_lobe(grid, pick.index);
-
-    var radiance = picked_radiance(lobe, pick, shading);
-    if (shading.isotropic) { radiance.phase = textureSampleLevel(PHASE, SAMPLER, local, 0.0).rgb; }
-
-    return radiance;
-}
-
-struct Pick {
-    index: u32,
-    // Σw / w: one over the pick's probability.
-    scale: f32,
-}
-
-// Where the weights are read: a probe's texels, or trilinearly at `local`.
-struct WeightSource {
-    nearest: bool,
-    probe: vec3<i32>,
-    local: vec3<f32>,
-}
-
-// The weights of lobes 4j..4j+3.
-fn weight_texel(source: WeightSource, j: u32) -> vec4<f32> {
-    if (source.nearest) {
-        let grid = vec3<i32>(probe_count());
-        return textureLoad(WEIGHTS, source.probe + grid * vec3<i32>(weight_tile(j)), 0);
-    }
-
-    return textureSampleLevel(WEIGHTS, SAMPLER, (vec3<f32>(weight_tile(j)) + source.local) / 2.0, 0.0);
-}
-
-// Lobe k with probability w_k / Σw; no lit lobe gives scale 0. Two passes over
-// the texels, no arrays: dynamically indexed arrays spill out of registers.
-fn pick_lobe(source: WeightSource, xi: f32) -> Pick {
-    let texels = (CASCADE_OPTS.vmm_size + 3u) / 4u;
-
-    var total = 0.0;
-    for (var j = 0u; j < texels; j++) { total += dot(weight_texel(source, j), vec4<f32>(1.0)); }
-
-    if (total <= 0.0) { return Pick(0u, 0.0); }
-
-    let threshold = min(xi, 0.99999) * total;
-    var cdf = 0.0;
-
-    for (var j = 0u; j < texels; j++) {
-        let w = weight_texel(source, j);
-        let prefix = cdf + vec4<f32>(w.x, w.x + w.y, w.x + w.y + w.z, w.x + w.y + w.z + w.w);
-
-        if (prefix.w > threshold) {
-            // Lobes at or below the threshold, zero weights included, come first.
-            let below = vec3<f32>(prefix.xyz <= vec3<f32>(threshold));
-            let k = u32(below.x + below.y + below.z);
-            let weight = dot(w, vec4<f32>(vec4<u32>(0u, 1u, 2u, 3u) == vec4<u32>(k)));
-            return Pick(4u * j + k, total / weight);
-        }
-
-        cdf = prefix.w;
-    }
-
-    return Pick(0u, 0.0);
-}
-
-fn picked_radiance(lobe: Lobe, pick: Pick, shading: Shading) -> Radiance {
-    let phi = pick.scale * lobe.phi;
-
-    var radiance = Radiance(phi * sg_inner_weight(lobe, shading.specular), vec3<f32>(0.0));
-    if (!shading.isotropic) { radiance.phase = phi * sg_inner_weight(lobe, shading.phase); }
-
-    return radiance;
-}
-
-fn probe_count() -> vec3<u32> {
-    return max(textureDimensions(GAUSSIAN) / vec3<u32>(4u, 4u, 2u), vec3<u32>(1u));
-}
-
-// Texel coordinates of the probe nearest `uv` moved by `offset` cells, clamped
-// to the grid.
-fn nearest_probe(uv: vec3<f32>, offset: vec3<f32>) -> vec3<i32> {
-    let probes = vec3<f32>(probe_count());
-    return vec3<i32>(clamp(floor(uv * probes + offset), vec3<f32>(0.0), probes - 1.0));
-}
-
-fn lobe_tile(k: u32) -> vec3<u32> {
-    return vec3<u32>(k & 3u, (k >> 2u) & 3u, (k >> 4u) & 1u);
-}
-
-fn weight_tile(j: u32) -> vec3<u32> {
-    return vec3<u32>(j & 1u, (j >> 1u) & 1u, (j >> 2u) & 1u);
 }
 
 fn unproject(v: vec3<f32>) -> vec3<f32> {

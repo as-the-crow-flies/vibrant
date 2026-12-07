@@ -9,6 +9,8 @@ pub struct GaussianRadianceBuffer {
     vmm: Texture,
     phi: Texture,
     irradiance: Texture,
+    // Level 0 as the tracers read it: blurred by [1, 4, 1] / 6 per axis.
+    _display: [Texture; 3],
     // Cascade 0's lobe selection weights, 4 lobes per texel in 2×2×2 tiles.
     weights: Texture,
     // `CascadeOpts` (include_volume, include_lines, vmm_size, cascade), one
@@ -19,6 +21,8 @@ pub struct GaussianRadianceBuffer {
     vmm_size: Cell<u32>,
     binding: BindGroup,
     binding_mipmap: Vec<BindGroup>,
+    // Level 0 → display, display → level 0.
+    binding_blur: [BindGroup; 2],
     probes: Vec<UVec3>,
 }
 
@@ -69,6 +73,27 @@ impl GaussianRadianceBuffer {
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
             view_formats: &[],
         });
+
+        let level_0 = |texture: &Texture| TextureDescriptor {
+            label,
+            size: texture.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D3,
+            format: Self::FORMAT,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        };
+        let display =
+            [&phi, &vmm, &irradiance].map(|texture| gpu.device().create_texture(&level_0(texture)));
+        let view = |texture: &Texture| {
+            texture.create_view(&TextureViewDescriptor {
+                label,
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
 
         let weights = gpu.device().create_texture(&TextureDescriptor {
             label,
@@ -125,21 +150,11 @@ impl GaussianRadianceBuffer {
             entries: &[
                 BindGroupEntry {
                     binding: 0,
-                    resource: BindingResource::TextureView(&phi.create_view(
-                        &TextureViewDescriptor {
-                            label,
-                            ..Default::default()
-                        },
-                    )),
+                    resource: BindingResource::TextureView(&view(&display[0])),
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: BindingResource::TextureView(&vmm.create_view(
-                        &TextureViewDescriptor {
-                            label,
-                            ..Default::default()
-                        },
-                    )),
+                    resource: BindingResource::TextureView(&view(&display[1])),
                 },
                 BindGroupEntry {
                     binding: 2,
@@ -155,16 +170,32 @@ impl GaussianRadianceBuffer {
                 },
                 BindGroupEntry {
                     binding: 8,
-                    resource: BindingResource::TextureView(&irradiance.create_view(
-                        &TextureViewDescriptor {
-                            label,
-                            base_mip_level: 0,
-                            mip_level_count: Some(1),
-                            ..Default::default()
-                        },
-                    )),
+                    resource: BindingResource::TextureView(&view(&display[2])),
                 },
             ],
+        });
+
+        // Level 0 → display and back: the blur's ping-pong.
+        let level_0_views: Vec<_> = [&phi, &vmm, &irradiance].into_iter().map(view).collect();
+        let display_views: Vec<_> = display.iter().map(view).collect();
+        let binding_blur = [
+            (&level_0_views, &display_views),
+            (&display_views, &level_0_views),
+        ]
+        .map(|(source, target)| {
+            gpu.device().create_bind_group(&BindGroupDescriptor {
+                label,
+                layout: &Self::layout_blur(gpu),
+                entries: &source
+                    .iter()
+                    .chain(target.iter())
+                    .enumerate()
+                    .map(|(binding, view)| BindGroupEntry {
+                        binding: binding as u32,
+                        resource: BindingResource::TextureView(view),
+                    })
+                    .collect::<Vec<_>>(),
+            })
         });
 
         let binding_mipmap = (0..Self::LEVELS)
@@ -263,12 +294,14 @@ impl GaussianRadianceBuffer {
             phi,
             vmm,
             irradiance,
+            _display: display,
             weights,
             cascade_opts,
             cascade_opts_stride,
             vmm_size: Cell::new(0),
             binding,
             binding_mipmap,
+            binding_blur,
             probes,
         }
     }
@@ -307,6 +340,19 @@ impl GaussianRadianceBuffer {
 
     pub fn binding(&self) -> &BindGroup {
         &self.binding
+    }
+
+    /// The blur pass's sources and targets: level 0 → display when `forward`.
+    pub fn binding_blur(&self, forward: bool) -> &BindGroup {
+        &self.binding_blur[!forward as usize]
+    }
+
+    /// Texels of level 0 holding the lobes in use, which the blur runs over:
+    /// lobe k sits in tile (k % 4, k / 4 % 4, k / 16).
+    pub fn blur_size(&self) -> UVec3 {
+        let lobes = self.vmm_size().max(1);
+        let tiles = UVec3::new(4.min(lobes), 4.min(lobes.div_ceil(4)), lobes.div_ceil(16));
+        self.probes[0] * tiles
     }
 
     pub fn binding_mipmap(&self, cascade: usize) -> &BindGroup {
@@ -394,6 +440,35 @@ impl GaussianRadianceBuffer {
                         count: None,
                     },
                 ],
+            })
+    }
+
+    /// Level 0's lobes and irradiance, then their display copies.
+    pub fn layout_blur(gpu: &Gpu) -> BindGroupLayout {
+        let texture = BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: false },
+            view_dimension: TextureViewDimension::D3,
+            multisampled: false,
+        };
+        let storage = BindingType::StorageTexture {
+            access: StorageTextureAccess::WriteOnly,
+            format: Self::FORMAT,
+            view_dimension: TextureViewDimension::D3,
+        };
+
+        gpu.device()
+            .create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: Some(type_name::<Self>()),
+                entries: &[texture, texture, texture, storage, storage, storage]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(binding, ty)| BindGroupLayoutEntry {
+                        binding: binding as u32,
+                        visibility: ShaderStages::COMPUTE,
+                        ty,
+                        count: None,
+                    })
+                    .collect::<Vec<_>>(),
             })
     }
 
