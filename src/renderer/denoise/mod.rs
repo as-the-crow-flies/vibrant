@@ -54,7 +54,6 @@ pub struct DenoiseInput<'a> {
 }
 
 pub struct Denoiser {
-    prefilter: Lazy<ComputePipeline>,
     temporal: Lazy<ComputePipeline>,
     spatial: Lazy<ComputePipeline>,
     layouts: Layouts,
@@ -66,7 +65,6 @@ pub struct Denoiser {
 }
 
 struct Layouts {
-    prefilter: BindGroupLayout,
     inputs: BindGroupLayout,
     history: BindGroupLayout,
     targets: BindGroupLayout,
@@ -76,10 +74,6 @@ struct Layouts {
 impl Denoiser {
     pub fn new(gpu: &Gpu) -> Self {
         let layouts = Layouts {
-            prefilter: layout(
-                gpu,
-                &[Slot::Texture, Slot::Storage(TextureFormat::Rgba16Float)],
-            ),
             inputs: layout(
                 gpu,
                 &[Slot::Uniform, Slot::Texture, Slot::Texture, Slot::Texture],
@@ -130,11 +124,6 @@ impl Denoiser {
         });
 
         Self {
-            prefilter: pipeline(
-                "Denoise::Prefilter",
-                "renderer/denoise/prefilter.wgsl",
-                vec![layouts.prefilter.clone()],
-            ),
             temporal: pipeline(
                 "Denoise::Temporal",
                 "renderer/denoise/temporal.wgsl",
@@ -218,20 +207,12 @@ impl Denoiser {
         let layouts = &self.layouts;
         let groups = (width.div_ceil(8), height.div_ceil(8));
 
-        let prefilter = gpu.binding(
-            "denoise/prefilter",
-            &layouts.prefilter,
-            vec![
-                BindingResource::TextureView(input.scene.view()),
-                BindingResource::TextureView(&state.filtered.1),
-            ],
-        );
         let inputs = gpu.binding(
             "denoise/inputs",
             &layouts.inputs,
             vec![
                 self.params.as_entire_binding(),
-                BindingResource::TextureView(&state.filtered.1),
+                BindingResource::TextureView(input.scene.view()),
                 BindingResource::TextureView(frame.line_depth().view()),
                 BindingResource::TextureView(frame.motion_depth().view()),
             ],
@@ -252,12 +233,6 @@ impl Denoiser {
                 BindingResource::TextureView(state.output.view()),
             ],
         );
-
-        let mut pass = compute_pass(cmd, "denoise/prefilter");
-        pass.set_pipeline(&self.prefilter);
-        pass.set_bind_group(0, &prefilter, &[]);
-        pass.dispatch_workgroups(groups.0, groups.1, 1);
-        drop(pass);
 
         let mut pass = compute_pass(cmd, "denoise/temporal");
         pass.set_pipeline(&self.temporal);
@@ -313,7 +288,6 @@ fn history_cap(previous: Mat4, current: Mat4, changed: bool) -> f32 {
 struct State {
     width: u32,
     height: u32,
-    filtered: (wgpu::Texture, TextureView),
     history: [History; 2],
     output: ColorBuffer,
 }
@@ -323,7 +297,6 @@ impl State {
         Self {
             width,
             height,
-            filtered: texture(gpu, width, height, TextureFormat::Rgba16Float),
             history: [0, 1].map(|_| History::new(gpu, width, height)),
             output: ColorBuffer::storage(gpu, width, height),
         }

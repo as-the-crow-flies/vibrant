@@ -60,9 +60,11 @@ fn trace(b: &Bench, sample: u32, jitter: Vec2) {
             ..Default::default()
         });
         b.line_render
-            .dispatch(cmd, &b.asset, &b.controller, &b.frame);
-        b.volume_render
             .dispatch(&b.gpu, cmd, &b.asset, &b.controller, &b.frame);
+        if env("SKIP_VOLUME", 0) == 0 {
+            b.volume_render
+                .dispatch(&b.gpu, cmd, &b.asset, &b.controller, &b.frame);
+        }
     });
 }
 

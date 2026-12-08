@@ -136,21 +136,31 @@ pub fn setup() -> Bench {
     FileStage::load_path_blocking(&PathBuf::from(volume_path));
     FileStage::load_path_blocking(&PathBuf::from(settings.line_path));
 
+    // WIDTH, HEIGHT, LINE_GRID, LIGHTMAP, VOLUME_SPP and HDRI override the
+    // frame size, line grid, probe resolution, samples per pixel and HDRI.
+    let var = |name: &str, default: u32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let (width, height) = (var("WIDTH", settings.width), var("HEIGHT", settings.height));
+
     let mut controller = Controller::new();
-    controller.settings_mut().width = settings.width;
-    controller.settings_mut().height = settings.height;
-    controller.set_viewport(settings.width as f32, settings.height as f32);
+    controller.settings_mut().width = width;
+    controller.settings_mut().height = height;
+    controller.settings_mut().volume = var("LINE_GRID", controller.settings().volume);
+    controller.set_viewport(width as f32, height as f32);
     if sharp {
         controller.camera_mut().set_fov(0.0);
     }
     controller
         .rendering_mut()
-        .set_lightmap_resolution(settings.lightmap_resolution);
+        .set_lightmap_resolution(var("LIGHTMAP", settings.lightmap_resolution));
     let lobes = lobes();
     controller.rendering_mut().set_lobes(lobes);
-    if let Some(samples) = std::env::var("VOLUME_SPP").ok().and_then(|n| n.parse().ok()) {
-        controller.rendering_mut().set_samples_per_pixel(samples);
-    }
+    let samples = var("VOLUME_SPP", controller.rendering().samples_per_pixel());
+    controller.rendering_mut().set_samples_per_pixel(samples);
     controller.settings_mut().alpha = alpha();
 
     let mut asset = Asset::new(&gpu);
@@ -199,10 +209,7 @@ pub fn setup() -> Bench {
             .as_ref()
             .map_or(0, |line| line.voxel_index().required_index_size()),
     );
-    asset.hdri.index = std::env::var("HDRI")
-        .ok()
-        .and_then(|index| index.parse().ok())
-        .unwrap_or(settings.hdri_index);
+    asset.hdri.index = var("HDRI", settings.hdri_index as u32) as usize;
     asset.hdri.settings_mut().rotation = settings.hdri_rotation;
     asset.hdri.settings_mut().strength = settings.hdri_strength;
     asset.hdri.update_settings(&gpu);
@@ -215,8 +222,8 @@ pub fn setup() -> Bench {
         .create_texture(&TextureDescriptor {
             label: Some("bench.present_target"),
             size: Extent3d {
-                width: settings.width,
-                height: settings.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -314,7 +321,7 @@ impl Bench {
             // Raster traces.
             Pass::new("line/trace", move |cmd| {
                 b.line_render
-                    .dispatch(cmd, &b.asset, &b.controller, &b.frame)
+                    .dispatch(&b.gpu, cmd, &b.asset, &b.controller, &b.frame)
             }),
             Pass::new("volume/trace", move |cmd| {
                 b.volume_render
@@ -420,13 +427,13 @@ impl Bench {
             .dispatch(cmd, pv, line, &asset.tractography);
     }
 
-    /// One-time population run from `setup`: scene build + a full radiance solve
-    /// via the direct calls `cascade.rs` benchmarks.
     /// Re-solve the cascade after a scene change, as the app does once.
     pub fn relight(&self) {
         self.time_pass(|cmd| self.prime_static(cmd));
     }
 
+    /// One-time population run from `setup`: scene build + a full radiance solve
+    /// via the direct calls `cascade.rs` benchmarks.
     fn prime_static(&self, cmd: &mut CommandEncoder) {
         self.record_scene_build(cmd);
 
@@ -464,7 +471,7 @@ impl Bench {
 
         // Combined mode: opaque lines first, then the volume clamped to them.
         self.line_render
-            .dispatch(cmd, asset, &self.controller, frame);
+            .dispatch(&self.gpu, cmd, asset, &self.controller, frame);
         self.volume_render
             .dispatch(&self.gpu, cmd, asset, &self.controller, frame);
 

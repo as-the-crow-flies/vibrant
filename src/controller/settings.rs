@@ -57,9 +57,6 @@ pub struct Settings {
     pub alpha: f32,
     pub line_roughness: f32,
     pub line_specular: f32,
-    /// Fraction of light a fibre lets through, scaling line shadows by
-    /// (1 - t): 0 = opaque, 1 = casts no shadows.
-    pub line_translucency: f32,
     /// Whether the slicing / clipping planes cull tractography lines.
     pub line_crop: bool,
     pub level: f32,
@@ -108,7 +105,7 @@ impl Settings {
         Self {
             width: 1920,
             height: 1080,
-            volume: 128,
+            volume: 256,
             index_buffer_size: 64,
             radius: 0.15,
             lighting: 0.85,
@@ -119,7 +116,6 @@ impl Settings {
             alpha: 1.0,
             line_roughness: 0.3,
             line_specular: 0.5,
-            line_translucency: 0.5,
             line_crop: true,
             level: 0.0,
             smoothing: 1.0,
@@ -133,7 +129,7 @@ impl Settings {
             crop_y_end: 0.5,
             crop_z_start: -0.5,
             crop_z_end: 1.0,
-            workgroups: 64,
+            workgroups: 256,
             plane: 0.33,
             render_mode: RenderMode::Combined,
             hdr: false,

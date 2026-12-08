@@ -70,6 +70,7 @@ impl LineRenderer {
 
     pub fn render(
         &self,
+        gpu: &Gpu,
         cmd: &mut CommandEncoder,
         controller: &Controller,
         asset: &Asset,
@@ -79,6 +80,6 @@ impl LineRenderer {
             return;
         }
 
-        self.render.dispatch(cmd, asset, controller, frame);
+        self.render.dispatch(gpu, cmd, asset, controller, frame);
     }
 }

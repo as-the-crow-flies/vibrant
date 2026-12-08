@@ -181,7 +181,7 @@ impl HdriBuffer {
             strength: 2.0,
             specular: 1.0,
             phase: 1.0,
-            roughness: 0.5,
+            roughness: 0.25,
             anisotropy: 0.0,
             importance: 1,
             prefilter: 1,

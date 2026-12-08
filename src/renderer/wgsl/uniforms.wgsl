@@ -27,7 +27,6 @@ struct Tractography {
     crop_end: f32,
     line_roughness: f32,
     line_specular: f32,
-    line_translucency: f32,
     line_extinction: f32,
 }
 

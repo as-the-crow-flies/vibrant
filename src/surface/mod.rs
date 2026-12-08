@@ -1,8 +1,10 @@
 pub mod accumulate;
 pub mod color;
+pub mod layers;
 
 use accumulate::{AccumulateBuffer, AccumulationPlan, AccumulationStatus, Accumulator};
 use color::ColorBuffer;
+use layers::{LineLayers, VolumeHits};
 use wgpu::{
     CommandEncoder, CompositeAlphaMode, CurrentSurfaceTexture, PresentMode, SurfaceColorSpace,
     SurfaceColorSpaces, SurfaceConfiguration, SurfaceTarget, SurfaceTexture, TextureFormat,
@@ -18,12 +20,14 @@ use crate::{
 };
 
 use super::gpu::Gpu;
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 
 pub struct Frame {
     color: ColorBuffer,
     line_depth: ColorBuffer,
     motion_depth: ColorBuffer,
+    line_layers: RefCell<Option<LineLayers>>,
+    volume_hits: RefCell<Option<VolumeHits>>,
     /// Per lighting mode (cascade, ray traced), a ping-pong pair.
     accum: [[ColorBuffer; 2]; 2],
     overlay: ColorBuffer,
@@ -36,6 +40,8 @@ impl Frame {
             color: ColorBuffer::new(gpu, settings.width, settings.height),
             line_depth: ColorBuffer::depth(gpu, settings.width, settings.height),
             motion_depth: ColorBuffer::depth(gpu, settings.width, settings.height),
+            line_layers: RefCell::new(None),
+            volume_hits: RefCell::new(None),
             accum: [0, 1]
                 .map(|_| [0, 1].map(|_| ColorBuffer::new(gpu, settings.width, settings.height))),
             overlay: ColorBuffer::overlay(gpu, settings.width, settings.height),
@@ -56,10 +62,40 @@ impl Frame {
     }
 
     /// The volume tracer's representative depth, as a near→far fraction like
-    /// [`Self::line_depth`]: where its transmittance first drops below 0.1.
+    /// [`Self::line_depth`]: where its transmittance first drops below 0.7.
     /// Cleared to `1.0` with the line depth; read to reproject the denoiser.
     pub fn motion_depth(&self) -> &ColorBuffer {
         &self.motion_depth
+    }
+
+    /// (Re)allocates the line layers to hold `count` crossings per pixel.
+    pub fn prepare_line_layers(&self, gpu: &Gpu, count: u32) {
+        let mut layers = self.line_layers.borrow_mut();
+        if layers.as_ref().is_none_or(|layers| layers.count() != count) {
+            let size = self.color.texture().size();
+            *layers = Some(LineLayers::new(gpu, size.width, size.height, count));
+        }
+    }
+
+    pub fn line_layers(&self) -> Ref<'_, LineLayers> {
+        Ref::map(self.line_layers.borrow(), |layers| {
+            layers.as_ref().expect("line layers prepared")
+        })
+    }
+
+    /// (Re)allocates the volume hits to hold `count` samples per pixel.
+    pub fn prepare_volume_hits(&self, gpu: &Gpu, count: u32) {
+        let mut hits = self.volume_hits.borrow_mut();
+        if hits.as_ref().is_none_or(|hits| hits.count() != count) {
+            let size = self.color.texture().size();
+            *hits = Some(VolumeHits::new(gpu, size.width, size.height, count));
+        }
+    }
+
+    pub fn volume_hits(&self) -> Ref<'_, VolumeHits> {
+        Ref::map(self.volume_hits.borrow(), |hits| {
+            hits.as_ref().expect("volume hits prepared")
+        })
     }
 
     /// One of the two ping-ponged accumulation buffers of lighting `mode`

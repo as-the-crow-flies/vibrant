@@ -1,13 +1,13 @@
-// The temporal half of Iglesias-Guitian et al. 2022: reproject last frame's
-// feature and per-pixel linear models, update the feature (eq. 12), then the
-// models by weighted recursive least squares (eqs. 8–14).
+// The temporal half of Iglesias-Guitian et al. 2022: filter the input (§6),
+// reproject last frame's feature and per-pixel linear models, update the
+// feature (eq. 12), then the models by weighted recursive least squares
+// (eqs. 8–14).
 use color;
 use model;
 use params;
 
-
 @group(0) @binding(0) var<uniform> PARAMS: Params;
-@group(0) @binding(1) var FILTERED: texture_2d<f32>;
+@group(0) @binding(1) var SCENE: texture_2d<f32>;
 @group(0) @binding(2) var LINE_DEPTH: texture_2d<f32>;
 @group(0) @binding(3) var MOTION_DEPTH: texture_2d<f32>;
 
@@ -46,10 +46,24 @@ const TOLERANCE: f32 = 1.0;
 // pixel footprints shows another point: a slice moving through the volume.
 const CHANGE_TOLERANCE: f32 = 4.0;
 
+const GROUP: i32 = 8;
+// The scene around the workgroup, 2 pixels wide, and the filtered input
+// around it, 1 pixel wide, for the neighbourhood clamp.
+const SCENE_TILE: i32 = GROUP + 4;
+const FILTERED_TILE: i32 = GROUP + 2;
+var<workgroup> SCENE_CACHE: array<vec3<f32>, SCENE_TILE * SCENE_TILE>;
+var<workgroup> FILTERED_CACHE: array<vec3<f32>, FILTERED_TILE * FILTERED_TILE>;
+
 @compute
 @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(FILTERED);
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) local: u32,
+) {
+    let size = textureDimensions(SCENE);
+    filter_tile(vec2<i32>(group.xy) * GROUP, size, i32(local));
+
     if (any(id.xy >= size)) { return; }
 
     let pixel = vec2<i32>(id.xy);
@@ -69,7 +83,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var length = 1.0;
     if (history.valid) { length = min(history.length + 1.0, PARAMS.history_cap); }
 
-    let input = textureLoad(FILTERED, pixel, 0).rgb;
+    let input = filtered(pixel - vec2<i32>(group.xy) * GROUP);
 
     var z = input;
     // A history the clamp has to pull far is stale, and so is its model.
@@ -77,7 +91,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (history.valid) {
         var previous = history.feature;
         if (PARAMS.samples == 0u) {
-            let bounds = neighbourhood(pixel, size);
+            let bounds = neighbourhood(pixel - vec2<i32>(group.xy) * GROUP);
             let clamped = clamp(previous, bounds[0], bounds[1]);
             stale = brightness(abs(previous - clamped)) > STALE * brightness(previous) + EPSILON;
             previous = clamped;
@@ -189,16 +203,53 @@ fn reproject(ndc: vec2<f32>, s: f32, point: vec3<f32>, size: vec2<u32>) -> Histo
     return result;
 }
 
-// The min and max of the filtered input around `pixel`, to clamp stale
-// history to (Karis 2014).
-fn neighbourhood(pixel: vec2<i32>, size: vec2<u32>) -> array<vec3<f32>, 2> {
+// Loads the scene around the workgroup at `corner`, then filters it with a
+// 3×3 binomial, close to a Gaussian of σ ≈ 0.7 px: the pixel reconstruction
+// filter in front of the denoiser (§6). Clamped to the edges like the reads.
+fn filter_tile(corner: vec2<i32>, size: vec2<u32>, local: i32) {
     let last = vec2<i32>(size) - 1;
+    let scene = corner - 2;
+
+    for (var i = local; i < SCENE_TILE * SCENE_TILE; i += GROUP * GROUP) {
+        let texel = clamp(scene + vec2<i32>(i % SCENE_TILE, i / SCENE_TILE), vec2<i32>(0), last);
+        SCENE_CACHE[i] = textureLoad(SCENE, texel, 0).rgb;
+    }
+
+    workgroupBarrier();
+
+    for (var i = local; i < FILTERED_TILE * FILTERED_TILE; i += GROUP * GROUP) {
+        let center = clamp(corner - 1 + vec2<i32>(i % FILTERED_TILE, i / FILTERED_TILE), vec2<i32>(0), last);
+        var sum = vec3<f32>(0.0);
+
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let weight = (0.5 - 0.25 * f32(abs(x))) * (0.5 - 0.25 * f32(abs(y)));
+                let tap = clamp(center + vec2<i32>(x, y), vec2<i32>(0), last) - scene;
+                sum += weight * SCENE_CACHE[tap.y * SCENE_TILE + tap.x];
+            }
+        }
+
+        FILTERED_CACHE[i] = sum;
+    }
+
+    workgroupBarrier();
+}
+
+// The filtered input at `local` in the workgroup.
+fn filtered(local: vec2<i32>) -> vec3<f32> {
+    let tile = local + 1;
+    return FILTERED_CACHE[tile.y * FILTERED_TILE + tile.x];
+}
+
+// The min and max of the filtered input around `local` in the workgroup, to
+// clamp stale history to (Karis 2014).
+fn neighbourhood(local: vec2<i32>) -> array<vec3<f32>, 2> {
     var lo = vec3<f32>(1e30);
     var hi = vec3<f32>(-1e30);
 
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let c = textureLoad(FILTERED, clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), last), 0).rgb;
+            let c = filtered(local + vec2<i32>(x, y));
             lo = min(lo, c);
             hi = max(hi, c);
         }

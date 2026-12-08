@@ -180,14 +180,16 @@ impl Renderer {
                 if combined {
                     // Lines first (opaque, writes depth `s`), then the volume
                     // clamped to it and composited over.
-                    self.line.render(&mut cmd, controller, &self.asset, frame);
+                    self.line
+                        .render(gpu, &mut cmd, controller, &self.asset, frame);
                     self.volume
                         .render(gpu, &mut cmd, controller, &self.asset, frame);
                 } else {
                     // Volume first, then transparent lines composited on top.
                     self.volume
                         .render(gpu, &mut cmd, controller, &self.asset, frame);
-                    self.line.render(&mut cmd, controller, &self.asset, frame);
+                    self.line
+                        .render(gpu, &mut cmd, controller, &self.asset, frame);
                 }
             }
 

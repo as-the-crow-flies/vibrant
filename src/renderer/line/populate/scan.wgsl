@@ -5,16 +5,31 @@ use block;
 
 @group(1) @binding(0) var COUNT: texture_3d<u32>;
 
+var<workgroup> SUM: atomic<u32>;
+var<workgroup> BASE: u32;
+
+// Reserves each voxel's range, one global atomic per workgroup.
 @compute
-@workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) voxel: vec3<u32>) {
+@workgroup_size(8, 8, 4)
+fn main(
+    @builtin(global_invocation_id) voxel: vec3<u32>,
+    @builtin(local_invocation_index) local_index: u32,
+) {
     let dim = textureDimensions(COUNT, 0);
+    let inside = all(voxel < dim);
 
-    if (any(voxel >= dim)) { return; }
+    var count = 0u;
+    if (inside) { count = textureLoad(COUNT, voxel, 0).x; }
 
-    let count = textureLoad(COUNT, voxel, 0).x;
+    let local = atomicAdd(&SUM, count);
+    workgroupBarrier();
 
-    if (count > 0u) {
-        OFFSET[block_index(voxel, dim)] = atomicAdd(&OFFSET_TOTAL, count);
+    if (local_index == 0u) {
+        BASE = atomicAdd(&OFFSET_TOTAL, atomicLoad(&SUM));
+    }
+    let base = workgroupUniformLoad(&BASE);
+
+    if (inside && count > 0u) {
+        OFFSET[block_index(voxel, dim)] = base + local;
     }
 }

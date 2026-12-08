@@ -58,12 +58,34 @@ fn main() {
         "shader / entry point", "workgroup", "max", "simd", "shared bytes"
     );
     for (path, source) in vibrant::renderer::wgsl::roots() {
-        if !path.contains(filter.as_str()) || !source.contains("@compute") {
+        if !path.contains(filter.as_str()) {
             continue;
         }
 
-        let module =
+        let mut module =
             naga::front::wgsl::parse_str(source).unwrap_or_else(|error| panic!("{path}: {error}"));
+
+        // WGSL=<dir> saves each matching root as the web gets it, to check
+        // against Chrome's Tint.
+        if let Ok(dir) = std::env::var("WGSL") {
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = format!("{dir}/{}", path.replace('/', "_"));
+            std::fs::write(file, format!("enable subgroups;\n{source}")).unwrap();
+        }
+        // MSL=<dir> saves each matching root's MSL, fragment shaders included.
+        if let Ok(dir) = std::env::var("MSL") {
+            naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+            let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+            let (code, _) = msl::write_string(&module, &info, &options, &Default::default())
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(format!("{dir}/{}.metal", path.replace('/', "_")), code).unwrap();
+        }
+        if !source.contains("@compute") {
+            continue;
+        }
         let info = Validator::new(
             ValidationFlags::all(),
             Capabilities::SUBGROUP | Capabilities::SHADER_FLOAT16_IN_FLOAT32,

@@ -304,14 +304,6 @@ impl RenderingWidget {
                             .track(self);
                         ui.end_row();
 
-                        ui.label("Translucency").on_hover_text(
-                            "How much light passes through the bundles, lightening \
-                             their shadows. 0 = opaque, 1 = no shadows.",
-                        );
-                        ui.slider(&mut settings.line_translucency, 0.0..=1.0, false)
-                            .track(self);
-                        ui.end_row();
-
                         ui.label("Specular").on_hover_text(
                             "Strength of mirror-like highlights on the bundles. \
                              0 = matte, 1 = glossy.",
@@ -678,6 +670,15 @@ impl RenderingWidget {
 
     pub fn samples_per_pixel(&self) -> u32 {
         self.samples_per_pixel
+    }
+
+    /// The index of [`Self::samples_per_pixel`] in [`SAMPLES_PER_PIXEL`], which
+    /// picks the tracers' pipelines.
+    pub fn samples_index(&self) -> usize {
+        SAMPLES_PER_PIXEL
+            .iter()
+            .position(|&n| n == self.samples_per_pixel)
+            .unwrap_or(0)
     }
 
     /// Override the samples per pixel. For headless callers (benches) that
