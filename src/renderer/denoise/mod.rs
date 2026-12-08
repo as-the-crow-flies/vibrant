@@ -102,6 +102,8 @@ impl Denoiser {
                     Slot::Texture,
                     Slot::Uniform,
                     Slot::Storage(ColorBuffer::FORMAT),
+                    Slot::Texture,
+                    Slot::ReadWrite(State::VARIANCE),
                 ],
             ),
         };
@@ -231,6 +233,8 @@ impl Denoiser {
                 BindingResource::TextureView(input.scene.view()),
                 self.params.as_entire_binding(),
                 BindingResource::TextureView(state.output.view()),
+                BindingResource::TextureView(frame.line_depth().view()),
+                BindingResource::TextureView(&state.variance.1),
             ],
         );
 
@@ -290,15 +294,20 @@ struct State {
     height: u32,
     history: [History; 2],
     output: ColorBuffer,
+    // Each pixel's relative sample variance while still.
+    variance: (wgpu::Texture, TextureView),
 }
 
 impl State {
+    const VARIANCE: TextureFormat = TextureFormat::R32Float;
+
     fn new(gpu: &Gpu, width: u32, height: u32) -> Self {
         Self {
             width,
             height,
             history: [0, 1].map(|_| History::new(gpu, width, height)),
             output: ColorBuffer::storage(gpu, width, height),
+            variance: texture(gpu, width, height, State::VARIANCE),
         }
     }
 }
@@ -367,6 +376,7 @@ enum Slot {
     Uniform,
     Texture,
     Storage(TextureFormat),
+    ReadWrite(TextureFormat),
 }
 
 fn layout(gpu: &Gpu, slots: &[Slot]) -> BindGroupLayout {
@@ -389,6 +399,11 @@ fn layout(gpu: &Gpu, slots: &[Slot]) -> BindGroupLayout {
                 },
                 Slot::Storage(format) => BindingType::StorageTexture {
                     access: StorageTextureAccess::WriteOnly,
+                    format,
+                    view_dimension: TextureViewDimension::D2,
+                },
+                Slot::ReadWrite(format) => BindingType::StorageTexture {
+                    access: StorageTextureAccess::ReadWrite,
                     format,
                     view_dimension: TextureViewDimension::D2,
                 },

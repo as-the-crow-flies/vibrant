@@ -221,6 +221,29 @@ fn streaks(image: &[u8], reference: &[u8], width: usize) -> f32 {
     correlation(1, 0) - correlation(0, 1)
 }
 
+/// Edge energy (mean absolute Laplacian of luma) relative to `reference`'s:
+/// 1 is as sharp, below is blurrier, above is noisier.
+fn detail(image: &[u8], reference: &[u8], width: usize) -> f32 {
+    let energy = |image: &[u8]| {
+        let luma: Vec<f32> = image
+            .chunks(4)
+            .map(|p| (p[0] as f32 + p[1] as f32 + p[2] as f32) / 3.0)
+            .collect();
+        let height = luma.len() / width;
+        let mut sum = 0.0;
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                let i = y * width + x;
+                sum +=
+                    (4.0 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - width] - luma[i + width])
+                        .abs();
+            }
+        }
+        sum
+    };
+    energy(image) / energy(reference)
+}
+
 /// Pixels per million whose mean channel error against `reference` exceeds
 /// 48 levels: specks and streaks.
 fn outliers(image: &[u8], reference: &[u8]) -> f32 {
@@ -345,9 +368,14 @@ fn main() {
         outliers(&moving_raw, &reference),
         outliers(&moving_denoised, &reference)
     );
+    println!(
+        "detail: raw {:.2}, denoised {:.2}",
+        detail(&moving_raw, &reference, width),
+        detail(&moving_denoised, &reference, width)
+    );
 
     // Holding still after the orbit: the feature becomes the running mean.
-    println!("still\traw\tdenoised");
+    println!("still\traw\tdenoised\tdetail raw\tdetail denoised");
     for n in 1..=env("STILL", 64) {
         trace(&b, 10_000 + n, jitter(n));
         let mean = accumulate(&b, n);
@@ -364,9 +392,11 @@ fn main() {
             let raw = export(&b, Some(mean), n, &format!("still_{n}_raw"));
             let denoised = export(&b, None, u32::MAX, &format!("still_{n}_denoised"));
             println!(
-                "{n}\t{:.2}\t{:.2}",
+                "{n}\t{:.2}\t{:.2}\t{:.2}\t{:.2}",
                 rms(&raw, &reference),
-                rms(&denoised, &reference)
+                rms(&denoised, &reference),
+                detail(&raw, &reference, width),
+                detail(&denoised, &reference, width)
             );
         }
     }

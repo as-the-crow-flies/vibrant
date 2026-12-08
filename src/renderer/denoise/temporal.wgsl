@@ -52,6 +52,7 @@ const GROUP: i32 = 8;
 const SCENE_TILE: i32 = GROUP + 4;
 const FILTERED_TILE: i32 = GROUP + 2;
 var<workgroup> SCENE_CACHE: array<vec3<f32>, SCENE_TILE * SCENE_TILE>;
+var<workgroup> LINE_CACHE: array<f32, SCENE_TILE * SCENE_TILE>;
 var<workgroup> FILTERED_CACHE: array<vec3<f32>, FILTERED_TILE * FILTERED_TILE>;
 
 @compute
@@ -205,7 +206,8 @@ fn reproject(ndc: vec2<f32>, s: f32, point: vec3<f32>, size: vec2<u32>) -> Histo
 
 // Loads the scene around the workgroup at `corner`, then filters it with a
 // 3×3 binomial, close to a Gaussian of σ ≈ 0.7 px: the pixel reconstruction
-// filter in front of the denoiser (§6). Clamped to the edges like the reads.
+// filter in front of the denoiser (§6), kept to the centre's line surface.
+// Clamped to the edges like the reads.
 fn filter_tile(corner: vec2<i32>, size: vec2<u32>, local: i32) {
     let last = vec2<i32>(size) - 1;
     let scene = corner - 2;
@@ -213,23 +215,30 @@ fn filter_tile(corner: vec2<i32>, size: vec2<u32>, local: i32) {
     for (var i = local; i < SCENE_TILE * SCENE_TILE; i += GROUP * GROUP) {
         let texel = clamp(scene + vec2<i32>(i % SCENE_TILE, i / SCENE_TILE), vec2<i32>(0), last);
         SCENE_CACHE[i] = textureLoad(SCENE, texel, 0).rgb;
+        LINE_CACHE[i] = textureLoad(LINE_DEPTH, texel, 0).r;
     }
 
     workgroupBarrier();
 
     for (var i = local; i < FILTERED_TILE * FILTERED_TILE; i += GROUP * GROUP) {
         let center = clamp(corner - 1 + vec2<i32>(i % FILTERED_TILE, i / FILTERED_TILE), vec2<i32>(0), last);
+        let line = LINE_CACHE[(center.y - scene.y) * SCENE_TILE + center.x - scene.x];
         var sum = vec3<f32>(0.0);
+        var total = 0.0;
 
         for (var y = -1; y <= 1; y++) {
             for (var x = -1; x <= 1; x++) {
-                let weight = (0.5 - 0.25 * f32(abs(x))) * (0.5 - 0.25 * f32(abs(y)));
                 let tap = clamp(center + vec2<i32>(x, y), vec2<i32>(0), last) - scene;
-                sum += weight * SCENE_CACHE[tap.y * SCENE_TILE + tap.x];
+                let k = tap.y * SCENE_TILE + tap.x;
+                if (!same_line(line, LINE_CACHE[k])) { continue; }
+
+                let weight = (0.5 - 0.25 * f32(abs(x))) * (0.5 - 0.25 * f32(abs(y)));
+                sum += weight * SCENE_CACHE[k];
+                total += weight;
             }
         }
 
-        FILTERED_CACHE[i] = sum;
+        FILTERED_CACHE[i] = sum / total;
     }
 
     workgroupBarrier();

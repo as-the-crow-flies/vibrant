@@ -1,7 +1,7 @@
 // The spatial half of Iglesias-Guitian et al. 2022 (§5.3): every model in a
 // 3×3 window predicts this pixel from its own feature; the predictions are
-// blended with bilateral weights. As good as the paper's 5×5 at 1–8 samples
-// per pixel, at a third of the reads.
+// blended with bilateral weights, within the centre's line surface. As good
+// as the paper's 5×5 at 1–8 samples per pixel, at a third of the reads.
 use color;
 use model;
 use params;
@@ -14,6 +14,9 @@ use params;
 @group(0) @binding(5) var SCENE: texture_2d<f32>;
 @group(0) @binding(6) var<uniform> PARAMS: Params;
 @group(0) @binding(7) var OUTPUT: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var LINE_DEPTH: texture_2d<f32>;
+// Relative variance of this pixel's samples while still.
+@group(0) @binding(9) var VARIANCE: texture_storage_2d<r32float, read_write>;
 
 const RADIUS: i32 = 1;
 // Spatial σ in pixels.
@@ -21,9 +24,16 @@ const SIGMA: f32 = 1.5;
 // Range bandwidth on the relative feature difference, as the wRLS weight.
 const BANDWIDTH: f32 = 0.75;
 const EPSILON: f32 = 1e-3;
-// While still, the output hands over to the accumulated mean of n samples by
-// n / (n + HANDOFF): the denoised image is worth about this many.
+// While still, the output hands over to the mean of n samples by at least
+// n / (n + HANDOFF), and sooner where the denoised image is biased, e.g. a
+// blurred fibre: further from the mean than the mean's own error σ²/n allows.
 const HANDOFF: f32 = 64.0;
+// Squared standard errors (3σ) the distance must exceed to count as bias.
+const SIGNIFICANCE: f32 = 9.0;
+// Samples before σ² is trusted for the bias test.
+const TRUSTED: f32 = 8.0;
+// Floor of the brightness that relative differences divide by.
+const DARK: f32 = 0.05;
 
 @compute
 @workgroup_size(8, 8)
@@ -37,6 +47,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let z = textureLoad(FEATURE, pixel, 0).rgb;
     let p = predictor(z);
     let luma = brightness(z);
+    let line = textureLoad(LINE_DEPTH, pixel, 0).r;
 
     var sum = vec3<f32>(0.0);
     var total = 0.0;
@@ -44,6 +55,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var y = -RADIUS; y <= RADIUS; y++) {
         for (var x = -RADIUS; x <= RADIUS; x++) {
             let texel = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), last);
+            if (!same_line(line, textureLoad(LINE_DEPTH, texel, 0).r)) { continue; }
+
             let other = brightness(textureLoad(FEATURE, texel, 0).rgb);
 
             let d = abs(luma - other) / (max(min(luma, other), 0.0) + EPSILON);
@@ -63,8 +76,42 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var color = max(sum / total, vec3<f32>(0.0));
     if (PARAMS.samples > 0u) {
         let n = f32(PARAMS.samples);
-        color = mix(color, textureLoad(MEAN, pixel, 0).rgb, n / (n + HANDOFF));
+        let mean = textureLoad(MEAN, pixel, 0).rgb;
+
+        // σ²: a running mean, from the second sample on, of the squared
+        // deviation from the mean over the window's pixels on this line
+        // surface. The mean includes the sample, so σ²/n = variance/(n − 1).
+        var variance = textureLoad(VARIANCE, pixel).r;
+        variance += (deviation(pixel, line, last) - variance) / (n - 1.0);
+        textureStore(VARIANCE, pixel, vec4<f32>(variance));
+        let error = variance / (n - 1.0);
+
+        let distance = (brightness(color) - brightness(mean)) / (brightness(mean) + DARK);
+        let bias = max(distance * distance - SIGNIFICANCE * error, 0.0);
+
+        var share = n / (n + HANDOFF);
+        if (n >= TRUSTED) { share = max(share, bias / (bias + error + 1e-12)); }
+        color = mix(color, mean, share);
     }
 
     textureStore(OUTPUT, pixel, vec4<f32>(color, textureLoad(SCENE, pixel, 0).a));
+}
+
+// This frame's mean squared relative deviation from the accumulated mean
+// around `pixel`, within its line surface.
+fn deviation(pixel: vec2<i32>, line: f32, last: vec2<i32>) -> f32 {
+    var sum = 0.0;
+    var count = 0.0;
+    for (var y = -RADIUS; y <= RADIUS; y++) {
+        for (var x = -RADIUS; x <= RADIUS; x++) {
+            let texel = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), last);
+            if (!same_line(line, textureLoad(LINE_DEPTH, texel, 0).r)) { continue; }
+
+            let mean = brightness(textureLoad(MEAN, texel, 0).rgb);
+            let d = (brightness(textureLoad(SCENE, texel, 0).rgb) - mean) / (mean + DARK);
+            sum += d * d;
+            count += 1.0;
+        }
+    }
+    return sum / count;
 }
