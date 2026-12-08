@@ -6,6 +6,7 @@
 //   cargo bench --bench denoise
 //   FRAMES=32 ORBIT=0.02 REFERENCE=256 TRACED=1 LINES=1 cargo bench --bench denoise
 //   SETTLE=256 cargo bench --bench denoise  # accumulate this many samples before orbiting
+//   ORBIT=0 ZOOM=-0.02 cargo bench --bench denoise  # zoom in (log distance per frame)
 
 mod harness;
 
@@ -266,6 +267,7 @@ fn main() {
     let mut b = harness::setup();
     let frames: u32 = env("FRAMES", 32);
     let orbit: f32 = env("ORBIT", 0.02);
+    let zoom: f32 = env("ZOOM", 0.0);
     let references: u32 = env("REFERENCE", 256);
 
     b.controller.settings_mut().ray_traced = env("TRACED", 0) != 0;
@@ -319,6 +321,7 @@ fn main() {
     let mut last = Vec::new();
     for i in 0..frames {
         b.controller.camera_mut().rotate(orbit, 0.0);
+        b.controller.camera_mut().zoom(zoom);
         let start = std::time::Instant::now();
         let scene = trace_spp(&b, i, spp);
         traced += start.elapsed();
@@ -353,7 +356,7 @@ fn main() {
     let reference = export(&b, Some(reference), u32::MAX, "reference");
 
     println!(
-        "moving ({frames} frames at {orbit} rad): raw {:.2}, denoised {:.2}",
+        "moving ({frames} frames at {orbit} rad, zoom {zoom}): raw {:.2}, denoised {:.2}",
         rms(&moving_raw, &reference),
         rms(&moving_denoised, &reference)
     );

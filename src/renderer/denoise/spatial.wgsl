@@ -30,8 +30,9 @@ const EPSILON: f32 = 1e-3;
 const HANDOFF: f32 = 64.0;
 // Squared standard errors (3σ) the distance must exceed to count as bias.
 const SIGNIFICANCE: f32 = 9.0;
-// Samples before σ² is trusted for the bias test.
-const TRUSTED: f32 = 8.0;
+// Samples over which the bias test fades in, so lines sharpen gradually.
+const TRUST_START: f32 = 1.0;
+const TRUST_END: f32 = 16.0;
 // Floor of the brightness that relative differences divide by.
 const DARK: f32 = 0.05;
 
@@ -90,7 +91,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let bias = max(distance * distance - SIGNIFICANCE * error, 0.0);
 
         var share = n / (n + HANDOFF);
-        if (n >= TRUSTED) { share = max(share, bias / (bias + error + 1e-12)); }
+        let trust = smoothstep(TRUST_START, TRUST_END, n);
+        share = max(share, trust * bias / (bias + error + 1e-12));
         color = mix(color, mean, share);
     }
 

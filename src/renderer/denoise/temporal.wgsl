@@ -177,6 +177,9 @@ fn reproject(ndc: vec2<f32>, s: f32, point: vec3<f32>, size: vec2<u32>) -> Histo
     var result = History();
     var total = 0.0;
     var best = 0.0;
+    var passed = 0u;
+    var low = vec3<f32>(1e30);
+    var high = vec3<f32>(-1e30);
 
     for (var k = 0; k < 4; k++) {
         let offset = vec2<i32>(k & 1, k >> 1u);
@@ -187,8 +190,12 @@ fn reproject(ndc: vec2<f32>, s: f32, point: vec3<f32>, size: vec2<u32>) -> Histo
         let depth = textureLoad(COVARIANCE_2_PREV, texel, 0).w;
         if (abs(depth - previous_point.z) > tolerance) { continue; }
 
-        result.feature += w * textureLoad(FEATURE_PREV, texel, 0).rgb;
+        let feature = textureLoad(FEATURE_PREV, texel, 0).rgb;
+        result.feature += w * feature;
         total += w;
+        passed += 1u;
+        low = min(low, feature);
+        high = max(high, feature);
 
         if (w > best) {
             best = w;
@@ -199,9 +206,44 @@ fn reproject(ndc: vec2<f32>, s: f32, point: vec3<f32>, size: vec2<u32>) -> Histo
     if (total < 1e-3) { return History(); }
 
     result.feature /= total;
+    // Bilinear softens the history a little every frame; on one surface,
+    // Catmull-Rom keeps it sharp, clamped to the 2×2 taps against ringing.
+    if (passed == 4u) {
+        result.feature = clamp(catmull_rom(base, f, lo, hi), low, high);
+    }
     result.valid = true;
     result.length = textureLoad(COVARIANCE_2_PREV, result.texel, 0).z;
     return result;
+}
+
+// The history feature at `base + f` through a 4×4 Catmull-Rom filter without
+// its corners (Karis 2014).
+fn catmull_rom(base: vec2<i32>, f: vec2<f32>, lo: vec2<i32>, hi: vec2<i32>) -> vec3<f32> {
+    let wx = catmull_rom_weights(f.x);
+    let wy = catmull_rom_weights(f.y);
+    var sum = vec3<f32>(0.0);
+    var total = 0.0;
+
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            if ((x == 0 || x == 3) && (y == 0 || y == 3)) { continue; }
+            let w = wx[x] * wy[y];
+            let texel = clamp(base + vec2<i32>(x - 1, y - 1), lo, hi);
+            sum += w * textureLoad(FEATURE_PREV, texel, 0).rgb;
+            total += w;
+        }
+    }
+
+    return sum / total;
+}
+
+fn catmull_rom_weights(t: f32) -> vec4<f32> {
+    return vec4<f32>(
+        t * (-0.5 + t * (1.0 - 0.5 * t)),
+        1.0 + t * t * (-2.5 + 1.5 * t),
+        t * (0.5 + t * (2.0 - 1.5 * t)),
+        t * t * (-0.5 + 0.5 * t),
+    );
 }
 
 // Loads the scene around the workgroup at `corner`, then filters it with a
