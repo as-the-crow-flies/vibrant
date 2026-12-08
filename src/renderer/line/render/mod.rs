@@ -120,6 +120,18 @@ impl LineRenderPipeline {
             })
     }
 
+    pub fn ready(&self, controller: &Controller) -> bool {
+        self.pipeline(controller).ready()
+    }
+
+    fn pipeline(&self, controller: &Controller) -> &Lazy<RenderPipeline> {
+        let samples = controller.radiance().samples_index();
+        match controller.settings().render_mode {
+            RenderMode::Combined => &self.combined[samples],
+            RenderMode::Overlay => &self.overlay[samples],
+        }
+    }
+
     pub fn dispatch(
         &self,
         gpu: &Gpu,
@@ -135,11 +147,7 @@ impl LineRenderPipeline {
         };
 
         let samples = controller.radiance().samples_index();
-
-        let pipeline = match controller.settings().render_mode {
-            RenderMode::Combined => &self.combined[samples],
-            RenderMode::Overlay => &self.overlay[samples],
-        };
+        let pipeline = self.pipeline(controller);
 
         frame.prepare_line_layers(gpu, SAMPLES_PER_PIXEL[samples] + 1);
         let layers = frame.line_layers();

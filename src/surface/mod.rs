@@ -300,6 +300,11 @@ impl Surface {
         self.accumulators[mode].plan(settings, dirty || (traced_dirty && mode == 1))
     }
 
+    /// Whether accumulating needs no pipeline that isn't built yet.
+    pub fn ready(&self) -> bool {
+        self.accumulate.ready()
+    }
+
     /// After the renderer has traced into `frame.color()` (when `rendered`),
     /// fold that sample into the running mean and return the buffer the
     /// present/export passes should tone map: the accumulated mean, the raw

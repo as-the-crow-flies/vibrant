@@ -17,7 +17,7 @@ use crate::{
         Asset,
     },
     controller::{widgets::rendering::SAMPLES_PER_PIXEL, Controller},
-    gpu::{Gpu, Lazy},
+    gpu::{warmup, Gpu, Lazy},
     surface::{color::ColorBuffer, layers::VolumeHits, Frame},
 };
 
@@ -180,6 +180,27 @@ impl GaussianVolumeRenderer {
             })
     }
 
+    pub fn ready(&self, controller: &Controller) -> bool {
+        let (lighting, samples) = (
+            Self::lighting(controller),
+            controller.radiance().samples_index(),
+        );
+        warmup::ready(&[
+            &self.march[lighting][samples],
+            &self.shade[lighting][samples],
+        ])
+    }
+
+    /// The pipeline row: cascade-lit, ray traced, or ray traced with mirror Fresnel.
+    fn lighting(controller: &Controller) -> usize {
+        let settings = controller.settings();
+        match (settings.ray_traced, settings.mirror_fresnel) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        }
+    }
+
     pub fn dispatch(
         &self,
         gpu: &Gpu,
@@ -203,12 +224,7 @@ impl GaussianVolumeRenderer {
         frame.prepare_line_layers(gpu, SAMPLES_PER_PIXEL[samples] + 1);
         frame.prepare_volume_hits(gpu, SAMPLES_PER_PIXEL[samples]);
 
-        let settings = controller.settings();
-        let lighting = match (settings.ray_traced, settings.mirror_fresnel) {
-            (false, _) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
-        };
+        let lighting = Self::lighting(controller);
 
         let viewport = controller.viewport();
         let mut quad = |label, march: bool, attachments: &[Option<RenderPassColorAttachment>]| {

@@ -8,7 +8,7 @@ use crate::{
         Asset,
     },
     controller::Controller,
-    gpu::{compute_pass, Gpu, Lazy},
+    gpu::{compute_pass, warmup, Gpu, Lazy},
 };
 
 pub struct LineOccupancyPipeline {
@@ -51,6 +51,10 @@ impl LineOccupancyPipeline {
                 )
             }),
         }
+    }
+
+    pub fn ready(&self) -> bool {
+        warmup::ready(&[&self.voxelize, &self.copy, &self.mipmap])
     }
 
     pub fn dispatch(

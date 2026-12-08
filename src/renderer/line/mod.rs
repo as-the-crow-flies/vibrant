@@ -37,6 +37,20 @@ impl LineRenderer {
         }
     }
 
+    /// Whether building and drawing the lines needs no pipeline that isn't
+    /// built yet.
+    pub fn ready(&self, controller: &Controller, asset: &Asset) -> bool {
+        if !controller.tractography().visible() || asset.line.is_none() {
+            return true;
+        }
+        let deposit = asset.physical_volume.is_none() || self.deposit.ready();
+        self.prepare.ready()
+            & self.occupancy.ready()
+            & self.populate.ready()
+            & deposit
+            & self.render.ready(controller)
+    }
+
     /// Builds the tractography acceleration structure (prepare/occupancy/populate). The occupancy density pyramid it produces is also what
     /// [`Self::deposit`] samples to bake line density into the shared
     /// [`PhysicalVolume`](crate::asset::volume::PhysicalVolume).

@@ -12,7 +12,7 @@ use crate::{
         Asset,
     },
     controller::Controller,
-    gpu::{compute_pass, Gpu, Lazy},
+    gpu::{compute_pass, warmup, Gpu, Lazy},
 };
 
 /// Segments are voxelized one hash class at a time, so each voxel's list is
@@ -105,6 +105,10 @@ impl LinePopulatePipeline {
             ranges_storage,
             ranges_uniform,
         }
+    }
+
+    pub fn ready(&self) -> bool {
+        warmup::ready(&[&self.count, &self.scatter, &self.scan, &self.populate])
     }
 
     fn ranges_layout(

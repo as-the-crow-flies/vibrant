@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{controller::Controller, gpu::Gpu, surface::Surface};
-use crate::controller::settings::RenderMode;
+use crate::controller::settings::{RenderMode, Settings};
 
 /// What [`Renderer::render`] wants the event loop to do next.
 pub struct RenderOutcome {
@@ -53,6 +53,8 @@ pub struct Renderer {
     denoise: Denoiser,
     /// The lighting mode the denoiser's history belongs to.
     denoise_mode: Option<usize>,
+    /// Changes from frames skipped while their pipelines compiled.
+    pending: Changes,
     ui: UiRenderer,
 
     asset: Asset,
@@ -71,6 +73,7 @@ impl Renderer {
             line: LineRenderer::new(gpu),
             denoise: Denoiser::new(gpu),
             denoise_mode: None,
+            pending: Changes::default(),
 
             asset: Asset::new(gpu),
         }
@@ -102,28 +105,40 @@ impl Renderer {
 
         self.asset.update(gpu, controller);
 
+        let changes = std::mem::take(&mut self.pending) | Changes::poll(&self.asset, controller);
+        let settings = *controller.settings();
+
+        // A frame whose pipelines aren't all built is skipped: they compile
+        // one per frame behind the progress bar, and its changes wait.
+        let ready = self.ready(controller, &settings);
+        if !ready {
+            self.pending = changes;
+        }
+
         // Anything the surface can't see for itself that invalidates the
         // accumulated image. Camera movement is polled here (not covered by
         // `lighting_changed`); the view-independent radiance cascades keep their
         // own gate, so a camera-only move just re-traces per sample.
-        let scene_changed = self.asset.changed() | controller.lighting_changed();
-        let reshaped =
-            self.asset.changed() | controller.volume_changed() | controller.line_changed();
-        let scene_dirty = scene_changed | controller.take_camera_changed();
+        let scene_changed = changes.asset | changes.lighting;
+        let reshaped = changes.asset | changes.volume | changes.line;
+        let scene_dirty = scene_changed | changes.camera;
 
-        let settings = *controller.settings();
-        let plan =
+        let plan = ready.then(|| {
             self.surface
-                .plan_accumulation(&settings, scene_dirty, controller.traced_changed());
+                .plan_accumulation(&settings, scene_dirty, changes.traced)
+        });
+        let render = plan.as_ref().is_some_and(|plan| plan.render);
 
-        self.asset
-            .environment
-            .update(gpu, controller, plan.jitter, plan.sample);
+        if let Some(plan) = &plan {
+            self.asset
+                .environment
+                .update(gpu, controller, plan.jitter, plan.sample);
+        }
 
         if let Some(frame) = self.surface.frame() {
             let mut cmd = gpu.cmd();
 
-            if plan.render {
+            if render {
                 self.clear.dispatch(&mut cmd, frame.color());
 
                 // Clear the combined-mode line-depth target to "far". The opaque
@@ -140,10 +155,9 @@ impl Renderer {
 
                 let combined = settings.render_mode == RenderMode::Combined;
 
-                let volume_changed = self.asset.changed() || controller.volume_changed();
-                let line_changed = self.asset.changed() || controller.line_changed();
-                let lighting_changed =
-                    volume_changed || line_changed || controller.light().changed();
+                let volume_changed = changes.asset || changes.volume;
+                let line_changed = changes.asset || changes.line;
+                let lighting_changed = volume_changed || line_changed || changes.light;
 
                 // Occupancy pyramid first: the line deposit samples it.
                 if line_changed {
@@ -197,14 +211,14 @@ impl Renderer {
             // and hand back the buffer the present/export passes tone map.
             let scene = self
                 .surface
-                .resolve(gpu, &mut cmd, &settings, plan.render)
+                .resolve(gpu, &mut cmd, &settings, render)
                 .expect("frame present");
 
             let scene = if !settings.denoise {
                 self.denoise_mode = None;
                 self.surface.set_denoised(false);
                 scene
-            } else if plan.render {
+            } else if render {
                 let mode = self.surface.mode();
                 let reset = self.denoise_mode != Some(mode);
                 self.denoise_mode = Some(mode);
@@ -265,6 +279,67 @@ impl Renderer {
             accumulating: self.surface.accumulating(&settings),
             loading: FileStage::loading() || warmup::pending(),
             repaint_after,
+        }
+    }
+}
+
+impl Renderer {
+    /// Whether this frame needs no pipeline that isn't built yet; queues the
+    /// ones it does.
+    fn ready(&self, controller: &Controller, settings: &Settings) -> bool {
+        let radiance = [&self.asset.radiance, &self.asset.radiance_lines];
+        let lighting = radiance
+            .into_iter()
+            .flatten()
+            .fold(true, |all, radiance| self.lighting.ready(radiance) & all);
+
+        self.clear.ready()
+            & self.surface.ready()
+            & self.volume.ready(controller, &self.asset)
+            & self.line.ready(controller, &self.asset)
+            & lighting
+            & (!settings.denoise || self.denoise.ready())
+    }
+}
+
+/// What changed since the last rendered frame.
+#[derive(Default, Clone, Copy)]
+struct Changes {
+    asset: bool,
+    lighting: bool,
+    volume: bool,
+    line: bool,
+    light: bool,
+    camera: bool,
+    traced: bool,
+}
+
+impl Changes {
+    fn poll(asset: &Asset, controller: &mut Controller) -> Self {
+        Self {
+            asset: asset.changed(),
+            lighting: controller.lighting_changed(),
+            volume: controller.volume_changed(),
+            line: controller.line_changed(),
+            light: controller.light().changed(),
+            camera: controller.take_camera_changed(),
+            traced: controller.traced_changed(),
+        }
+    }
+}
+
+impl std::ops::BitOr for Changes {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            asset: self.asset | other.asset,
+            lighting: self.lighting | other.lighting,
+            volume: self.volume | other.volume,
+            line: self.line | other.line,
+            light: self.light | other.light,
+            camera: self.camera | other.camera,
+            traced: self.traced | other.traced,
         }
     }
 }

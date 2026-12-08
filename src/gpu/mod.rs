@@ -216,8 +216,8 @@ impl Gpu {
         ShaderSource::Wgsl(Cow::Owned(source))
     }
 
-    /// Defers `build` (typically shader + pipeline creation) to first use or
-    /// [`warmup::step`].
+    /// Defers `build` (typically shader + pipeline creation) to first use or,
+    /// once [`Lazy::ready`] queued it, [`warmup::step`].
     pub fn lazy<T: 'static>(
         &self,
         label: impl Display + 'static,

@@ -9,7 +9,7 @@ use crate::{
         volume_fraction::VolumeFractionBuffer,
         Asset,
     },
-    gpu::{compute_pass, Gpu, Lazy},
+    gpu::{compute_pass, warmup, Gpu, Lazy},
 };
 
 /// Bakes the transfer functions after any fraction, mask or crop edit: per
@@ -78,6 +78,10 @@ impl VolumeTransferPipeline {
             extinction_layout,
             classified_layout,
         }
+    }
+
+    pub fn ready(&self) -> bool {
+        warmup::ready(&[&self.lut, &self.majorant, &self.extinction, &self.mipmap])
     }
 
     pub fn dispatch(&self, gpu: &Gpu, cmd: &mut CommandEncoder, asset: &Asset) {

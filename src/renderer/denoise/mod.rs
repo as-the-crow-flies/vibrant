@@ -18,7 +18,7 @@ use wgpu::{
 
 use crate::{
     controller::{settings::RenderMode, Controller},
-    gpu::{compute_pass, Gpu, Lazy},
+    gpu::{compute_pass, warmup, Gpu, Lazy},
     surface::{color::ColorBuffer, Frame},
 };
 
@@ -149,6 +149,10 @@ impl Denoiser {
     }
 
     /// The last denoised image, if any.
+    pub fn ready(&self) -> bool {
+        warmup::ready(&[&self.temporal, &self.spatial])
+    }
+
     pub fn output(&self) -> Option<&ColorBuffer> {
         self.state.as_ref().map(|state| &state.output)
     }

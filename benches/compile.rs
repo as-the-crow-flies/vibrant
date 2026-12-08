@@ -57,6 +57,7 @@ fn main() {
         ),
     );
 
+    warmup::queue_all();
     while warmup::pending() {
         warmup::step();
     }

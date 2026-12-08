@@ -12,7 +12,7 @@ use crate::{
         tractography::Tractography,
         volume::PhysicalVolume,
     },
-    gpu::{compute_pass, Gpu, Lazy},
+    gpu::{compute_pass, warmup, Gpu, Lazy},
 };
 
 /// Writes neutral line density (from the occupancy pyramid) into the shared
@@ -47,6 +47,10 @@ impl LineDepositPipeline {
                 )
             }),
         }
+    }
+
+    pub fn ready(&self) -> bool {
+        warmup::ready(&[&self.deposit, &self.mipmap])
     }
 
     pub fn dispatch(
