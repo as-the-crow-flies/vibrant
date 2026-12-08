@@ -389,6 +389,10 @@ impl Controller {
         &self.camera
     }
 
+    pub fn camera_mut(&mut self) -> &mut Camera {
+        &mut self.camera
+    }
+
     /// Whether the view moved since the last call (rotate/pan/zoom/reset),
     /// clearing the flag. Used by the renderer to reset frame accumulation.
     pub fn take_camera_changed(&mut self) -> bool {

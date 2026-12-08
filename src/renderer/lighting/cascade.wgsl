@@ -43,8 +43,9 @@ const SAMPLES: u32 = WORKGROUP * SAMPLES_PER_THREAD;
 
 // Every probe takes the cheapest of:
 // - EMPTY: no extinction within EMPTY_MARGIN cells. Never read, so it writes
-//   nothing: the renderer reads up to LOOKUP_JITTER (2) + 1 cells from what
-//   it shades, and a child sits within one parent cell of its parents.
+//   nothing: the renderer reads up to 2 cells from what it shades (the
+//   display blur's and the trilinear lookup's), and a child sits within one
+//   parent cell of its parents.
 // - COPY: stores the parent's lobes. Either no neighbour has LOCAL_MATTER
 //   optical depth across a probe cell, so nothing nearby blocks the parent's
 //   light, or every parent within IRRADIANCE_MARGIN cells of the probe's

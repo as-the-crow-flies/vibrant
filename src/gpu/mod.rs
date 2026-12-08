@@ -216,8 +216,8 @@ impl Gpu {
         ShaderSource::Wgsl(Cow::Owned(source))
     }
 
-    /// Defers `build` (typically shader + pipeline creation) to first use or
-    /// [`warmup::step`].
+    /// Defers `build` (typically shader + pipeline creation) to first use or,
+    /// once [`Lazy::ready`] queued it, [`warmup::step`].
     pub fn lazy<T: 'static>(
         &self,
         label: impl Display + 'static,
@@ -276,6 +276,16 @@ impl Gpu {
         target: ColorTargetState,
         module: &ShaderModule,
     ) -> RenderPipeline {
+        self.quad_targets(label, layout, &[Some(target)], module)
+    }
+
+    pub fn quad_targets(
+        &self,
+        label: &str,
+        layout: &PipelineLayout,
+        targets: &[Option<ColorTargetState>],
+        module: &ShaderModule,
+    ) -> RenderPipeline {
         self.device()
             .create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(label),
@@ -293,7 +303,7 @@ impl Gpu {
                 fragment: Some(FragmentState {
                     module,
                     entry_point: Some("fragment"),
-                    targets: &[Some(target)],
+                    targets,
                     compilation_options: Default::default(),
                 }),
                 multisample: Default::default(),

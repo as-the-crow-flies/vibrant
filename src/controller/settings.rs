@@ -57,9 +57,6 @@ pub struct Settings {
     pub alpha: f32,
     pub line_roughness: f32,
     pub line_specular: f32,
-    /// Fraction of light a fibre lets through, scaling line shadows by
-    /// (1 - t): 0 = opaque, 1 = casts no shadows.
-    pub line_translucency: f32,
     /// Whether the slicing / clipping planes cull tractography lines.
     pub line_crop: bool,
     pub level: f32,
@@ -86,8 +83,6 @@ pub struct Settings {
     /// unchanged (progressive refinement + sub-pixel AA). When off, every frame
     /// renders from scratch like a game loop and the app never idles.
     pub accumulate: bool,
-    /// Jitter the probe lookups while accumulating (volume and lines).
-    pub lookup_jitter: bool,
     /// Hard cap on accumulated samples; accumulation stops here even if the
     /// noise metric never drops below `noise_threshold`.
     pub max_samples: u32,
@@ -95,6 +90,8 @@ pub struct Settings {
     /// the render loop goes idle. Larger = stop sooner (noisier).
     pub noise_threshold: f32,
     pub noise: Noise,
+    /// Denoise every traced frame (Iglesias-Guitian et al. 2022).
+    pub denoise: bool,
     /// Light the volume by tracing a ray to the environment per sample instead
     /// of reading the radiance cascade. Accumulates separately.
     pub ray_traced: bool,
@@ -108,7 +105,7 @@ impl Settings {
         Self {
             width: 1920,
             height: 1080,
-            volume: 128,
+            volume: 256,
             index_buffer_size: 64,
             radius: 0.15,
             lighting: 0.85,
@@ -119,7 +116,6 @@ impl Settings {
             alpha: 1.0,
             line_roughness: 0.3,
             line_specular: 0.5,
-            line_translucency: 0.5,
             line_crop: true,
             level: 0.0,
             smoothing: 1.0,
@@ -133,16 +129,16 @@ impl Settings {
             crop_y_end: 0.5,
             crop_z_start: -0.5,
             crop_z_end: 1.0,
-            workgroups: 64,
+            workgroups: 256,
             plane: 0.33,
             render_mode: RenderMode::Combined,
             hdr: false,
             hdr_headroom: 1.0,
             accumulate: true,
-            lookup_jitter: true,
             max_samples: 512,
             noise_threshold: 1.0e-3,
             noise: Noise::Blue,
+            denoise: true,
             ray_traced: false,
             mirror_fresnel: false,
         }

@@ -6,7 +6,7 @@ use wgpu::{
 };
 
 use crate::{
-    gpu::{compute_pass, Gpu, Lazy},
+    gpu::{compute_pass, warmup, Gpu, Lazy},
     surface::{accumulate::AccumulateBuffer, color::ColorBuffer, Frame},
 };
 
@@ -50,6 +50,10 @@ impl AccumulatePipeline {
     /// `prev` holds the mean of the earlier samples, the result is written to
     /// `next`. The caller primes the sample count via
     /// [`AccumulateBuffer::set_sample`] first.
+    pub fn ready(&self) -> bool {
+        warmup::ready(&[&self.accumulate, &self.reduce])
+    }
+
     pub fn accumulate(
         &self,
         cmd: &mut CommandEncoder,

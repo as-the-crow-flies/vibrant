@@ -7,7 +7,7 @@ use wgpu::{
     BindGroupLayoutEntry, BindingType, Buffer, BufferBindingType, BufferUsages, ShaderStages,
 };
 
-use crate::{asset::hdri::LOOKUP_JITTER, controller::Controller, gpu::Gpu};
+use crate::{controller::Controller, gpu::Gpu};
 
 /// Tractography-only render parameters, pulled out of the `Environment` uniform.
 /// Uploaded straight from `controller.settings()` each frame; the line passes
@@ -28,11 +28,8 @@ pub struct TractographySettings {
     pub crop_end: f32,
     pub line_roughness: f32,
     pub line_specular: f32,
-    pub line_translucency: f32,
     /// Line extinction per unit volume fraction, per mm: 1 / (2 r).
     pub line_extinction: f32,
-    /// Probe lookup jitter in probe cells; 0 unless accumulating.
-    pub lookup_jitter: f32,
 }
 
 pub struct Tractography {
@@ -77,15 +74,9 @@ impl Tractography {
             crop_end: s.crop_end,
             line_roughness: s.line_roughness,
             line_specular: s.line_specular,
-            line_translucency: s.line_translucency,
             // Randomly oriented cylinders: mean projected area is a quarter of
             // the surface (Cauchy), so σ = f / (2r).
             line_extinction: 1.0 / (2.0 * s.radius.max(1e-3)),
-            lookup_jitter: if s.accumulate && s.lookup_jitter {
-                LOOKUP_JITTER
-            } else {
-                0.0
-            },
         };
 
         gpu.queue()
@@ -94,6 +85,10 @@ impl Tractography {
 
     pub fn binding(&self) -> &BindGroup {
         &self.binding
+    }
+
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
     }
 
     pub fn layout(gpu: &Gpu) -> BindGroupLayout {

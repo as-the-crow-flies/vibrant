@@ -265,6 +265,7 @@ impl LineBuffer {
             usage: BufferUsages::VERTEX | BufferUsages::STORAGE,
         });
 
+        // Kept segments, then the same sorted by hash class (line/populate).
         let indices = gpu.device().create_buffer(&BufferDescriptor {
             label,
             size: (n_segments as u64 * 8).max(4),

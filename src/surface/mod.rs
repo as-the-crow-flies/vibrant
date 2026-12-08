@@ -1,8 +1,10 @@
 pub mod accumulate;
 pub mod color;
+pub mod layers;
 
 use accumulate::{AccumulateBuffer, AccumulationPlan, AccumulationStatus, Accumulator};
 use color::ColorBuffer;
+use layers::{LineLayers, VolumeHits};
 use wgpu::{
     CommandEncoder, CompositeAlphaMode, CurrentSurfaceTexture, PresentMode, SurfaceColorSpace,
     SurfaceColorSpaces, SurfaceConfiguration, SurfaceTarget, SurfaceTexture, TextureFormat,
@@ -18,11 +20,14 @@ use crate::{
 };
 
 use super::gpu::Gpu;
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 
 pub struct Frame {
     color: ColorBuffer,
     line_depth: ColorBuffer,
+    motion_depth: ColorBuffer,
+    line_layers: RefCell<Option<LineLayers>>,
+    volume_hits: RefCell<Option<VolumeHits>>,
     /// Per lighting mode (cascade, ray traced), a ping-pong pair.
     accum: [[ColorBuffer; 2]; 2],
     overlay: ColorBuffer,
@@ -34,6 +39,9 @@ impl Frame {
         Self {
             color: ColorBuffer::new(gpu, settings.width, settings.height),
             line_depth: ColorBuffer::depth(gpu, settings.width, settings.height),
+            motion_depth: ColorBuffer::depth(gpu, settings.width, settings.height),
+            line_layers: RefCell::new(None),
+            volume_hits: RefCell::new(None),
             accum: [0, 1]
                 .map(|_| [0, 1].map(|_| ColorBuffer::new(gpu, settings.width, settings.height))),
             overlay: ColorBuffer::overlay(gpu, settings.width, settings.height),
@@ -51,6 +59,43 @@ impl Frame {
     /// `t` to it. Cleared to `1.0` when no line is drawn.
     pub fn line_depth(&self) -> &ColorBuffer {
         &self.line_depth
+    }
+
+    /// The volume tracer's representative depth, as a near→far fraction like
+    /// [`Self::line_depth`]: where its transmittance first drops below 0.7.
+    /// Cleared to `1.0` with the line depth; read to reproject the denoiser.
+    pub fn motion_depth(&self) -> &ColorBuffer {
+        &self.motion_depth
+    }
+
+    /// (Re)allocates the line layers to hold `count` crossings per pixel.
+    pub fn prepare_line_layers(&self, gpu: &Gpu, count: u32) {
+        let mut layers = self.line_layers.borrow_mut();
+        if layers.as_ref().is_none_or(|layers| layers.count() != count) {
+            let size = self.color.texture().size();
+            *layers = Some(LineLayers::new(gpu, size.width, size.height, count));
+        }
+    }
+
+    pub fn line_layers(&self) -> Ref<'_, LineLayers> {
+        Ref::map(self.line_layers.borrow(), |layers| {
+            layers.as_ref().expect("line layers prepared")
+        })
+    }
+
+    /// (Re)allocates the volume hits to hold `count` samples per pixel.
+    pub fn prepare_volume_hits(&self, gpu: &Gpu, count: u32) {
+        let mut hits = self.volume_hits.borrow_mut();
+        if hits.as_ref().is_none_or(|hits| hits.count() != count) {
+            let size = self.color.texture().size();
+            *hits = Some(VolumeHits::new(gpu, size.width, size.height, count));
+        }
+    }
+
+    pub fn volume_hits(&self) -> Ref<'_, VolumeHits> {
+        Ref::map(self.volume_hits.borrow(), |hits| {
+            hits.as_ref().expect("volume hits prepared")
+        })
     }
 
     /// One of the two ping-ponged accumulation buffers of lighting `mode`
@@ -83,6 +128,8 @@ pub struct Surface {
     accumulators: [Accumulator; 2],
     /// The lighting mode of the last plan.
     mode: Cell<usize>,
+    /// Whether the scene presented is denoised: then without the low-sample blur.
+    denoised: Cell<bool>,
     changed: bool,
     /// The HDR presentation to use when the toggle is on, or `None` when the
     /// surface can't present HDR at all. `ExtendedSrgbLinear` (native) is
@@ -127,6 +174,7 @@ impl Surface {
             accumulate_buffer: AccumulateBuffer::new(gpu),
             accumulators: [Accumulator::new(), Accumulator::new()],
             mode: Cell::new(0),
+            denoised: Cell::new(false),
             hdr,
             presentation: Presentation::Sdr,
             hdr_headroom: 2.0,
@@ -175,8 +223,7 @@ impl Surface {
     /// exactly the on-screen SDR look, UI included. `scene` is the tone-map
     /// input (the accumulated mean, or the raw sample buffer).
     pub fn export(&self, gpu: &Gpu, cmd: &mut CommandEncoder, frame: &Frame, scene: &ColorBuffer) {
-        self.present
-            .set_uniform(gpu, 1.0, self.accumulator().samples());
+        self.present.set_uniform(gpu, 1.0, self.blur_samples());
         self.present
             .export(cmd, scene, frame, frame.export().view());
     }
@@ -193,14 +240,30 @@ impl Surface {
                 self.hdr_headroom.clamp(1.0, self.hdr_headroom_limit(gpu))
             };
 
-            self.present
-                .set_uniform(gpu, headroom, self.accumulator().samples());
+            self.present.set_uniform(gpu, headroom, self.blur_samples());
             self.present
                 .dispatch(&mut cmd, scene, frame, &view, self.presentation);
 
             gpu.submit(cmd);
             gpu.queue().present(surface);
         }
+    }
+
+    pub fn set_denoised(&self, denoised: bool) {
+        self.denoised.set(denoised);
+    }
+
+    fn blur_samples(&self) -> u32 {
+        if self.denoised.get() {
+            u32::MAX
+        } else {
+            self.accumulator().samples()
+        }
+    }
+
+    /// The lighting mode of the last plan.
+    pub fn mode(&self) -> usize {
+        self.mode.get()
     }
 
     fn accumulator(&self) -> &Accumulator {
@@ -235,6 +298,11 @@ impl Surface {
         }
 
         self.accumulators[mode].plan(settings, dirty || (traced_dirty && mode == 1))
+    }
+
+    /// Whether accumulating needs no pipeline that isn't built yet.
+    pub fn ready(&self) -> bool {
+        self.accumulate.ready()
     }
 
     /// After the renderer has traced into `frame.color()` (when `rendered`),

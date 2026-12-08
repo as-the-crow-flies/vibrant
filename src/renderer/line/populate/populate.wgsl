@@ -8,10 +8,16 @@ use voxelize;
 
 @group(1) @binding(0) var<storage> LINE_INDEX: array<u32>;
 @group(1) @binding(1) var<storage> LINE_VERTEX: array<vec4<f32>>;
-@group(1) @binding(2) var<storage> LINE_LENGTH: u32;
 @group(1) @binding(3) var<storage, read_write> LINE_OFFSET: atomic<u32>;
 
 @group(2) @binding(0) var<uniform> TRACTOGRAPHY: Tractography;
+
+// This dispatch's hash class: its range of LINE_INDEX's sorted half.
+struct Range {
+    start: u32,
+    end: u32,
+}
+@group(3) @binding(0) var<uniform> RANGE: Range;
 
 const WORKGROUP_SIZE: u32 = 256;
 const CHUNK_SIZE: u32 = 32;
@@ -21,7 +27,7 @@ var<workgroup> WORKGROUP_OFFSET: u32;
 @compute
 @workgroup_size(WORKGROUP_SIZE)
 fn main(@builtin(local_invocation_index) local: u32) {
-    let n_indices = LINE_LENGTH;
+    let n_indices = RANGE.end - RANGE.start;
     let scale = f32(TRACTOGRAPHY.volume);
     let radius = TRACTOGRAPHY.radius;
 
@@ -39,12 +45,13 @@ fn main(@builtin(local_invocation_index) local: u32) {
 
             if (index_index >= n_indices) { continue; }
 
-            let index = LINE_INDEX[index_index];
-
-            let v0 = unpack_vertex_scale(LINE_VERTEX[index + 0], scale);
+            let index = LINE_INDEX[RANGE.start + index_index];
+            let raw = LINE_VERTEX[index];
+            let v0 = unpack_vertex_scale(raw, scale);
             let v1 = unpack_vertex_scale(LINE_VERTEX[index + 1], scale);
 
-            voxelize(index, v0, v1, radius);
+            // The hash class (top 4 hash bits) rides in the top 4 index bits.
+            voxelize(index | ((unpack_hash(raw.w) >> 4u) << 28u), v0, v1, radius);
         }
     }
 }

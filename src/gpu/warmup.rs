@@ -1,5 +1,5 @@
 use std::{
-    cell::{LazyCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     fmt::Display,
     ops::Deref,
@@ -9,36 +9,50 @@ use std::{
 
 use web_time::Instant;
 
-type Cell<T> = LazyCell<T, Box<dyn FnOnce() -> T>>;
+/// A value built on first use. A frame checks [`Lazy::ready`] first, which
+/// queues it for [`step`] instead, so it compiles behind the progress bar.
+pub struct Lazy<T>(Rc<Inner<T>>);
 
-/// A lazily built value that is also queued for background warm-up: the
-/// first deref builds it if [`step`] hasn't got to it yet.
-pub struct Lazy<T>(Rc<Cell<T>>);
+struct Inner<T> {
+    label: String,
+    value: OnceCell<T>,
+    build: Cell<Option<Box<dyn FnOnce() -> T>>>,
+    queued: Cell<bool>,
+}
 
 impl<T: 'static> Lazy<T> {
     /// Logs how long `build` took at debug level.
     pub fn new(label: impl Display + 'static, build: impl FnOnce() -> T + 'static) -> Self {
-        let label = label.to_string();
-
-        let cell = Rc::new(LazyCell::new(Box::new({
-            let label = label.clone();
-            move || {
-                let start = Instant::now();
-                let value = build();
-                let elapsed = start.elapsed();
-                log::debug!("{label}: {:.1} ms", elapsed.as_secs_f64() * 1000.0);
-                BUILDS.with_borrow_mut(|builds| builds.push((label, elapsed)));
-                value
-            }
-        }) as Box<dyn FnOnce() -> T>));
-
-        let weak: Weak<dyn Force> = Rc::downgrade(&cell) as Weak<Cell<T>>;
-        QUEUE.with_borrow_mut(|queue| {
-            queue.pending.push_back(weak);
-            queue.total += 1;
+        let inner = Rc::new(Inner {
+            label: label.to_string(),
+            value: OnceCell::new(),
+            build: Cell::new(Some(Box::new(build))),
+            queued: Cell::new(false),
         });
+        let weak: Weak<dyn Force> = Rc::downgrade(&inner) as Weak<Inner<T>>;
+        ALL.with_borrow_mut(|all| all.push(weak));
+        Self(inner)
+    }
 
-        Self(cell)
+    /// Whether it is built; if not, queues it for [`step`].
+    pub fn ready(&self) -> bool {
+        let weak: Weak<dyn Force> = Rc::downgrade(&self.0) as Weak<Inner<T>>;
+        enqueue(weak);
+        self.0.value.get().is_some()
+    }
+}
+
+impl<T> Inner<T> {
+    fn get(&self) -> &T {
+        self.value.get_or_init(|| {
+            let build = self.build.take().expect("built once");
+            let start = Instant::now();
+            let value = build();
+            let elapsed = start.elapsed();
+            log::debug!("{}: {:.1} ms", self.label, elapsed.as_secs_f64() * 1000.0);
+            BUILDS.with_borrow_mut(|builds| builds.push((self.label.clone(), elapsed)));
+            value
+        })
     }
 }
 
@@ -46,18 +60,58 @@ impl<T> Deref for Lazy<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0
+        self.0.get()
+    }
+}
+
+/// Whether every one of `lazies` is built, queueing the rest (all of them,
+/// not just up to the first).
+pub fn ready(lazies: &[&dyn Ready]) -> bool {
+    lazies.iter().filter(|lazy| !lazy.ready()).count() == 0
+}
+
+pub trait Ready {
+    fn ready(&self) -> bool;
+}
+
+impl<T: 'static> Ready for Lazy<T> {
+    fn ready(&self) -> bool {
+        Lazy::ready(self)
     }
 }
 
 trait Force {
     fn force(&self);
+    /// Whether it still has to be queued, marking it queued.
+    fn claim(&self) -> bool;
 }
 
-impl<T> Force for Cell<T> {
+impl<T> Force for Inner<T> {
     fn force(&self) {
-        LazyCell::force(self);
+        self.get();
     }
+
+    fn claim(&self) -> bool {
+        self.value.get().is_none() && !self.queued.replace(true)
+    }
+}
+
+fn enqueue(weak: Weak<dyn Force>) {
+    if weak.upgrade().is_some_and(|value| value.claim()) {
+        QUEUE.with_borrow_mut(|queue| {
+            queue.pending.push_back(weak);
+            queue.total += 1;
+        });
+    }
+}
+
+/// Queues every value not built yet, e.g. to compile all variants.
+pub fn queue_all() {
+    let all = ALL.with_borrow_mut(|all| {
+        all.retain(|weak| weak.strong_count() > 0);
+        all.clone()
+    });
+    all.into_iter().for_each(enqueue);
 }
 
 #[derive(Default)]
@@ -69,6 +123,7 @@ struct Queue {
 
 thread_local! {
     static QUEUE: RefCell<Queue> = RefCell::default();
+    static ALL: RefCell<Vec<Weak<dyn Force>>> = RefCell::default();
     static BUILDS: RefCell<Vec<(String, Duration)>> = RefCell::default();
 }
 
@@ -82,7 +137,7 @@ pub fn step() {
         next
     });
 
-    // Outside the borrow: building may register new lazies.
+    // Outside the borrow: building may create new lazies.
     if let Some(value) = next {
         value.force();
     }

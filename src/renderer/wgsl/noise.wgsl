@@ -36,10 +36,3 @@ fn white_noise(seed: vec3<u32>) -> vec4<f32> {
     // Top 24 bits, so the float never rounds up to 1.
     return vec4<f32>(vec4<u32>(a, b.x) >> vec4<u32>(8u)) * U24_TO_UNIT;
 }
-
-// Uniform [0, 1) → tent on [-1, 1] by inverse CDF.
-fn tent(u: vec3<f32>) -> vec3<f32> {
-    let lower = sqrt(2.0 * u) - 1.0;
-    let upper = 1.0 - sqrt(2.0 * (1.0 - u));
-    return select(upper, lower, u < vec3<f32>(0.5));
-}

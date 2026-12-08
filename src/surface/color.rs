@@ -2,11 +2,12 @@ use std::any::type_name;
 
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendState,
-    Color, ColorTargetState, ColorWrites, Extent3d, FilterMode, LoadOp, MipmapFilterMode,
-    Operations, RenderPassColorAttachment, SamplerBindingType, SamplerDescriptor, ShaderStages,
-    StoreOp, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-    TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
+    BlendFactor, BlendOperation, BlendState, Color, ColorTargetState, ColorWrites, Extent3d,
+    FilterMode, LoadOp, MipmapFilterMode, Operations, RenderPassColorAttachment,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, StoreOp, Texture, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension,
 };
 
 use crate::gpu::Gpu;
@@ -44,6 +45,17 @@ impl ColorBuffer {
             height,
             Self::FORMAT,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        )
+    }
+
+    /// A scene-format buffer compute passes write, as the denoiser's output.
+    pub fn storage(gpu: &Gpu, width: u32, height: u32) -> Self {
+        Self::create(
+            gpu,
+            width,
+            height,
+            Self::FORMAT,
+            TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
         )
     }
 
@@ -202,14 +214,6 @@ impl ColorBuffer {
         }
     }
 
-    pub fn target_blend() -> ColorTargetState {
-        ColorTargetState {
-            format: Self::FORMAT,
-            blend: Some(BlendState::ALPHA_BLENDING),
-            write_mask: ColorWrites::all(),
-        }
-    }
-
     /// Premultiplied-alpha "over" blending: `dst = src.rgb + dst.rgb·(1−src.a)`.
     /// The volume tracer returns radiance already weighted by coverage, so this
     /// composites it over whatever the (earlier, opaque) line pass wrote.
@@ -217,6 +221,23 @@ impl ColorBuffer {
         ColorTargetState {
             format: Self::FORMAT,
             blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: ColorWrites::all(),
+        }
+    }
+
+    /// Adds the colour and keeps the alpha.
+    pub fn target_additive() -> ColorTargetState {
+        let add = |src_factor, dst_factor| BlendComponent {
+            src_factor,
+            dst_factor,
+            operation: BlendOperation::Add,
+        };
+        ColorTargetState {
+            format: Self::FORMAT,
+            blend: Some(BlendState {
+                color: add(BlendFactor::One, BlendFactor::One),
+                alpha: add(BlendFactor::Zero, BlendFactor::One),
+            }),
             write_mask: ColorWrites::all(),
         }
     }

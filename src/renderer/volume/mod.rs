@@ -24,6 +24,15 @@ impl VolumeRenderer {
         }
     }
 
+    /// Whether baking and drawing the volume needs no pipeline that isn't
+    /// built yet.
+    pub fn ready(&self, controller: &Controller, asset: &Asset) -> bool {
+        if asset.physical_volume.is_none() {
+            return true;
+        }
+        self.transfer.ready() & (asset.volumes.is_empty() || self.render.ready(controller))
+    }
+
     /// After any fraction, mask or crop edit.
     pub fn transfer(&self, gpu: &Gpu, cmd: &mut CommandEncoder, asset: &Asset) {
         self.transfer.dispatch(gpu, cmd, asset);

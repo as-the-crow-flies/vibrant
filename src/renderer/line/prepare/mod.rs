@@ -30,6 +30,10 @@ impl LinePreparePipeline {
         }
     }
 
+    pub fn ready(&self) -> bool {
+        self.prepare.ready()
+    }
+
     pub fn dispatch(&self, cmd: &mut CommandEncoder, asset: &Asset, line: &LineBuffer) {
         line.clear_length(cmd);
 

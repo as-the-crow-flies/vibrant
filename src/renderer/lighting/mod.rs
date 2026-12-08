@@ -6,7 +6,11 @@ use crate::{
         environment::Environment, hdri::HdriBuffer, radiance::GaussianRadianceBuffer,
         volume::PhysicalVolume, Asset,
     },
-    gpu::{compute_pass, Gpu, Lazy},
+    gpu::{
+        compute_pass,
+        warmup::{self, Ready},
+        Gpu, Lazy,
+    },
 };
 
 pub const VMM_SIZE_OPTIONS: [u32; 3] = [8, 16, 32];
@@ -28,6 +32,8 @@ pub struct LightingRenderer {
     // One pipeline per distinct `CASCADE_LAYOUT` entry and lobe count; the
     // level is read from the radiance buffer's `CASCADE_OPTS`.
     pipelines: Vec<(CascadeKey, Lazy<ComputePipeline>)>,
+    // One per axis.
+    blur: [Lazy<ComputePipeline>; 3],
 }
 
 impl LightingRenderer {
@@ -61,7 +67,43 @@ impl LightingRenderer {
             })
             .collect();
 
-        Self { pipelines }
+        let blur = [0u32, 1, 2].map(|axis| {
+            gpu.lazy("GaussianRadianceBlur", move |gpu| {
+                gpu.compute(
+                    "GaussianRadianceBlur",
+                    &gpu.pipeline_layout(&[&GaussianRadianceBuffer::layout_blur(gpu)]),
+                    &gpu.shader_with("renderer/lighting/blur.wgsl", &[("AXIS", &axis)]),
+                )
+            })
+        });
+
+        Self { pipelines, blur }
+    }
+
+    /// Whether solving `radiance` needs no pipeline that isn't built yet.
+    pub fn ready(&self, radiance: &GaussianRadianceBuffer) -> bool {
+        let cascades = (0..GaussianRadianceBuffer::LEVELS as usize)
+            .map(|cascade| self.pipeline(radiance, cascade));
+        let lazies: Vec<&dyn Ready> = cascades
+            .chain(&self.blur)
+            .map(|lazy| lazy as &dyn Ready)
+            .collect();
+        warmup::ready(&lazies)
+    }
+
+    fn pipeline(
+        &self,
+        radiance: &GaussianRadianceBuffer,
+        cascade: usize,
+    ) -> &Lazy<ComputePipeline> {
+        let (workgroup, shader) = CASCADE_LAYOUT[cascade];
+        let key = (workgroup, shader, radiance.vmm_size());
+        let (_, pipeline) = self
+            .pipelines
+            .iter()
+            .find(|(layout, _)| *layout == key)
+            .expect("cascade pipeline");
+        pipeline
     }
 
     pub fn dispatch_for(
@@ -85,6 +127,15 @@ impl LightingRenderer {
         for cascade in (0..GaussianRadianceBuffer::LEVELS as usize).rev() {
             self.cascade(cmd, environment, hdri, radiance, volume, cascade);
         }
+
+        // Level 0 → display → level 0 → display.
+        let size = (radiance.blur_size() + 3) / 4;
+        for (axis, pipeline) in self.blur.iter().enumerate() {
+            let mut pass = compute_pass(cmd, "cascade/blur");
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, radiance.binding_blur(axis != 1), &[]);
+            pass.dispatch_workgroups(size.x, size.y, size.z);
+        }
     }
 
     pub fn cascade(
@@ -98,15 +149,7 @@ impl LightingRenderer {
     ) {
         let mut pass = compute_pass(cmd, &format!("cascade/{cascade}"));
 
-        let (workgroup, shader) = CASCADE_LAYOUT[cascade];
-        let key = (workgroup, shader, radiance.vmm_size());
-        let (_, pipeline) = self
-            .pipelines
-            .iter()
-            .find(|(layout, _)| *layout == key)
-            .expect("cascade pipeline");
-
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(self.pipeline(radiance, cascade));
         pass.set_bind_group(0, radiance.binding_mipmap(cascade), &[]);
         pass.set_bind_group(1, volume.binding_read(), &[]);
         pass.set_bind_group(2, environment.binding(), &[]);
