@@ -21,6 +21,9 @@ fn main(
     var count = 0u;
     if (inside) { count = textureLoad(COUNT, voxel, 0).x; }
 
+    if (local_index == 0u) { atomicStore(&SUM, 0u); }
+    workgroupBarrier();
+
     let local = atomicAdd(&SUM, count);
     workgroupBarrier();
 

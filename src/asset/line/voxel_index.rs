@@ -137,8 +137,8 @@ impl VoxelIndexBuffer {
         let offset_total = self.offset_total.clone();
 
         self.required_index_size.refresh(async move {
-            let bytes: u32 = gpu.read_buffer(&offset_total).await?[0];
-            Some((bytes * 4).div_ceil(1024 * 1024))
+            let entries: u32 = gpu.read_buffer(&offset_total).await?[0];
+            Some((entries as u64 * 4).div_ceil(1024 * 1024) as u32)
         });
     }
 }
